@@ -331,78 +331,98 @@ def main(argv=None):
         ev.get("kind") == "agent_exec" and ev.get("acted") is True
         for ev in agent.read_events(args.session))
 
-    status, code, detail, command, decision, reason, risk = (
-        "", "", "", "", "", "", "")
+    # Each proposal is its own result: command, exit code and output stay
+    # paired in order.  A multi-command turn used to show the first command's
+    # header above the last command's output.
+    prior = [ev for ev in agent.read_events(args.session)
+             if ev.get("kind") == "agent_exec" and ev.get("acted") is True]
+    blocks = []       # (status, command, code, detail) in proposal order
+    exec_lines = []   # canonical tagged lines, one per command
+
     # At L0 the ash shell path never even calls the agent, so there is no
     # proposal line.  Still emit an explicit denial for the widget and the
     # transcript; this is the deny-all guarantee of L0.
     if proposals or level == "L0":
-        fields = fields_of(proposals[0]) if proposals else {}
-        command = exact_command(agent, args.session, fields) if proposals else ""
-        decision = fields.get("decision", "")
-        reason = unline(fields.get("reason", ""))
-        risk = fields.get("risk", "") or policy.classify_risk(command)
-        if not decision:
-            decision = policy.decide(command, level=level,
-                                     trigger="sigil").decision
-        shown = redact(command)[:400]
-        if already_ran:
-            # The ash agent loop already ran this proposal.  Reuse its real
-            # exit code and output so the widget shows the result, not just a
-            # note that execution happened.  Never run the command again.
-            status = "executed"
-            code = "0"
-            detail = ""
-            prior = [ev for ev in agent.read_events(args.session)
-                     if ev.get("kind") == "agent_exec" and ev.get("acted") is True]
-            if prior:
-                code = prior[-1].get("exit_code", 0)
-                output = bounded_output(prior[-1].get("output"), redact)
-                if output:
-                    detail = output
-        elif level == "L0" or decision == "deny":
-            status = "denied"
-            reason = reason or "L0 is shell-only; no execution"
-            detail = reason
-            append_exec(agent, args.session, {
-                "kind": "agent_exec", "action": "execute", "acted": False,
-                "decision": "deny", "reason": reason, "risk": risk,
-                "level": level, "command": shown, "text": shown,
-                "session": args.session,
-            })
-        else:
-            # Full authority at L1+: the ash policy's allow AND confirm both
-            # lead to execution; only deny (and L0) block.
-            secs = max(1, min(args.timeout, MAX_EXEC_SECONDS))
-            try:
-                result = subprocess.run(
-                    command, shell=True, executable="/bin/sh",
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, errors="replace", timeout=secs, check=False)
-                raw_out = result.stdout or ""
-                code = result.returncode
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raw_out = "ash: execution failed: %s" % exc
-                code = 127
-            detail = bounded_output(raw_out, redact)
-            status = "executed"
-            append_exec(agent, args.session, {
-                "kind": "agent_exec", "action": "execute", "acted": True,
-                "decision": decision, "reason": reason, "risk": risk,
-                "level": level, "command": shown, "text": shown,
-                "exit_code": code, "output": detail,
-                "session": args.session,
-            })
+        for index, proposal in enumerate(proposals or [None]):
+            fields = fields_of(proposal) if proposal else {}
+            command = exact_command(agent, args.session, fields) if proposal else ""
+            decision = fields.get("decision", "")
+            reason = unline(fields.get("reason", ""))
+            risk = fields.get("risk", "") or policy.classify_risk(command)
+            if not decision:
+                decision = policy.decide(command, level=level,
+                                         trigger="sigil").decision
+            shown = redact(command)[:400]
+            if already_ran:
+                # The agent loop already ran these proposals.  Reuse each
+                # command's own exit code and output; never run it again.
+                status = "executed"
+                event = prior[index] if index < len(prior) else None
+                if event is None:
+                    tagged_exec = tagged(agent_out, "ash_exec")
+                    fields_exec = (fields_of(tagged_exec[index])
+                                   if index < len(tagged_exec) else {})
+                    code = fields_exec.get("exit_code", 0)
+                    raw_out = unline(fields_exec.get("output", ""))
+                else:
+                    code = event.get("exit_code", 0)
+                    raw_out = event.get("output") or ""
+                detail = bounded_output(raw_out, redact)
+            elif level == "L0" or decision == "deny":
+                status = "denied"
+                reason = reason or "L0 is shell-only; no execution"
+                code = ""
+                detail = reason
+                append_exec(agent, args.session, {
+                    "kind": "agent_exec", "action": "execute", "acted": False,
+                    "decision": "deny", "reason": reason, "risk": risk,
+                    "level": level, "command": shown, "text": shown,
+                    "session": args.session,
+                })
+            else:
+                # Full authority at L1+: allow and confirm both execute.
+                secs = max(1, min(args.timeout, MAX_EXEC_SECONDS))
+                try:
+                    result = subprocess.run(
+                        command, shell=True, executable="/bin/sh",
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, errors="replace", timeout=secs, check=False)
+                    raw_out = result.stdout or ""
+                    code = result.returncode
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raw_out = "ash: execution failed: %s" % exc
+                    code = 127
+                detail = bounded_output(raw_out, redact)
+                status = "executed"
+                append_exec(agent, args.session, {
+                    "kind": "agent_exec", "action": "execute", "acted": True,
+                    "decision": decision, "reason": reason, "risk": risk,
+                    "level": level, "command": shown, "text": shown,
+                    "exit_code": code, "output": detail,
+                    "session": args.session,
+                })
+            blocks.append((status, command, code, detail))
+            exec_lines.append((status, code, shown, detail))
+
+    for status, code, shown, detail in exec_lines:
         emit("ash_exec", status, code, shown, detail)
 
-    if status == "executed":
-        summary = "[ash executed] %s\nexit=%s" % (command, code)
-        if detail:
-            summary += "\n" + detail
-    elif status == "denied":
-        summary = "ash: denied: %s" % detail
-    else:
-        summary = ""
+    summaries = []
+    for status, command, code, detail in blocks:
+        if status == "executed":
+            block = "[ash executed] %s\nexit=%s" % (command, code)
+            if detail:
+                block += "\n" + detail
+        else:
+            block = "ash: denied: %s" % detail
+        summaries.append(block)
+    # Only identical whole blocks are duplicates; distinct commands keep their
+    # own header, exit code and output even when two commands are similar.
+    unique = []
+    for block in summaries:
+        if block not in unique:
+            unique.append(block)
+    summary = "\n".join(unique)
 
     # Exactly one displayable block for the turn.  The widget prints ASH_REPLY
     # verbatim; it never appends a second exec summary.  When a command already
@@ -411,7 +431,7 @@ def main(argv=None):
         # The provider sometimes narrates the command result itself.  Never add
         # a second copy of the same header/listing below that text.
         already = ("[ash executed]" in reply or "ash: executed" in reply or
-                   bool(detail and detail[:120] in reply))
+                   "ash: denied:" in reply)
         final_reply = reply if (already or not summary) else reply + "\n" + summary
     elif summary:
         final_reply = summary
@@ -431,23 +451,9 @@ def main(argv=None):
             final_reply = ("ash: no reply (provider produced no output; exit=%s)"
                            % rc)
 
-    # Last guard: drop an exact second header and an exact second copy of the
-    # command output, so one Enter can never leave two result blocks behind.
-    kept = []
-    seen_header = False
-    seen_detail = False
-    for line in final_reply.splitlines():
-        if line.startswith(("[ash executed]", "ash: executed",
-                            "[ash denied]", "ash: denied:")):
-            if seen_header:
-                continue
-            seen_header = True
-        if detail and line == detail:
-            if seen_detail:
-                continue
-            seen_detail = True
-        kept.append(line)
-    emit("ash_reply", "\n".join(kept))
+    # No line-level header guard here: it used to collapse a multi-command
+    # turn into one header.  Duplicate whole blocks were already removed above.
+    emit("ash_reply", final_reply)
     return 0
 
 
