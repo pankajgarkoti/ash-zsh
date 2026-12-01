@@ -11,8 +11,11 @@
  * clean_and_redact(), session naming, locking and the JSONL format.
  *
  * Safety: the only agent entry point is the ash-ask builtin.  It checks the
- * ASH_AGENT_ENABLED opt-in gate before spawning anything, waits at most
- * ASH_ASK_TIMEOUT seconds, and never executes or inserts a proposal.
+ * ASH_AGENT_ENABLED opt-in gate before spawning anything and waits at most
+ * ASH_ASK_TIMEOUT seconds.  Policy and execution are delegated to ash's own
+ * Python path via ash/ash_exec_bridge.py under ASH_ZSH_ROOT: L1+ executes the
+ * agent's proposal, L0 denies it.  Nothing is ever inserted into the command
+ * line by the native layer.
  */
 
 #include "zsh.mdh"
@@ -87,6 +90,32 @@ ash_root(void)
     len = strlen(home) + strlen("/Desktop/code/ash") + 1;
     out = zalloc(len);
     snprintf(out, len, "%s/Desktop/code/ash", home);
+    zsfree(home);
+    return out;
+}
+
+/* Where this fork's Python bridge lives.  ASH_ROOT may point elsewhere. */
+static char *
+ash_zsh_root(void)
+{
+    char *v = ash_env("ASH_ZSH_ROOT");
+    char *home;
+    char *out;
+    int len;
+
+    if (v && *v)
+	return v;
+    if (v)
+	zsfree(v);
+    home = ash_env("HOME");
+    if (!home || !*home) {
+	if (home)
+	    zsfree(home);
+	return ztrdup("/home/pankajgarkoti/Desktop/code/ash-zsh");
+    }
+    len = strlen(home) + strlen("/Desktop/code/ash-zsh") + 1;
+    out = zalloc(len);
+    snprintf(out, len, "%s/Desktop/code/ash-zsh", home);
     zsfree(home);
     return out;
 }
@@ -412,13 +441,108 @@ ash_reply_from_output(char *output)
     return reply;
 }
 
+/*
+ * Decode one field of an `ash_exec` line.  shlex.quote() leaves safe words
+ * bare and quotes the rest; literal newlines and backslashes were encoded as
+ * \n and \\ by the bridge, the same way ash_agent encodes ash_reply.
+ */
+static char *
+ash_next_field(const char **pp)
+{
+    const char *p = *pp;
+    char *raw;
+    char *out;
+    int i = 0, j = 0, k = 0;
+
+    while (*p == ' ' || *p == '\t')
+	p++;
+    raw = zalloc(strlen(p) + 1);
+    if (*p == '\'') {
+	p++;
+	while (*p && *p != '\'') {
+	    if (*p == '\\' && p[1] == '\'' && p[2] == '\'') {
+		raw[i++] = '\'';
+		p += 3;
+	    } else {
+		raw[i++] = *p++;
+	    }
+	}
+	if (*p == '\'')
+	    p++;
+    } else {
+	while (*p && *p != ' ' && *p != '\t')
+	    raw[i++] = *p++;
+    }
+    raw[i] = '\0';
+    *pp = p;
+    out = zalloc((size_t) i * 2 + 1);
+    for (j = 0; j < i; j++) {
+	if (raw[j] == '\\' && j + 1 < i) {
+	    if (raw[j + 1] == 'n') {
+		out[k++] = '\n';
+		j++;
+		continue;
+	    }
+	    if (raw[j + 1] == '\\') {
+		out[k++] = '\\';
+		j++;
+		continue;
+	    }
+	}
+	out[k++] = raw[j];
+    }
+    out[k] = '\0';
+    zsfree(raw);
+    return out;
+}
+
+/* Publish the bridge's execution result as shell parameters. */
+static void
+ash_apply_exec(char *output)
+{
+    char *line;
+
+    for (line = output; line && *line;) {
+	char *end = strchr(line, '\n');
+	const char *p;
+	char *status, *code, *command, *detail;
+
+	if (end)
+	    *end = '\0';
+	if (!strncmp(line, "ash_exec ", 9)) {
+	    p = line + 9;
+	    status = ash_next_field(&p);
+	    code = ash_next_field(&p);
+	    command = ash_next_field(&p);
+	    detail = ash_next_field(&p);
+	    setsparam("ASH_EXEC_STATUS", ztrdup(status));
+	    setsparam("ASH_EXEC_EXIT", ztrdup(code));
+	    setsparam("ASH_EXEC_COMMAND", ztrdup(command));
+	    if (!strcmp(status, "denied"))
+		setsparam("ASH_EXEC_REASON", ztrdup(detail));
+	    else
+		setsparam("ASH_EXEC_OUTPUT", ztrdup(detail));
+	    zsfree(status);
+	    zsfree(code);
+	    zsfree(command);
+	    zsfree(detail);
+	    if (end)
+		*end = '\n';
+	    break;
+	}
+	if (!end)
+	    break;
+	*end = '\n';
+	line = end + 1;
+    }
+}
+
 /**/
 mod_export int
 bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
 {
     char *query;
-    char *line;
-    char *root;
+    char *zroot;
     char *level;
     char *to;
     char *out;
@@ -443,6 +567,12 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
 	zwarnnam(name, "usage: ash-ask <query>");
 	return 1;
     }
+    /* Never show a stale execution result from an earlier turn. */
+    setsparam("ASH_EXEC_STATUS", ztrdup(""));
+    setsparam("ASH_EXEC_EXIT", ztrdup(""));
+    setsparam("ASH_EXEC_COMMAND", ztrdup(""));
+    setsparam("ASH_EXEC_OUTPUT", ztrdup(""));
+    setsparam("ASH_EXEC_REASON", ztrdup(""));
     if (qlen > ASH_MAX_QUERY)
 	qlen = ASH_MAX_QUERY;
     query = zalloc((size_t) qlen + 3);
@@ -463,13 +593,13 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
     }
     query[len] = '\0';
 
-    root = ash_root();
-    if (!root) {
+    zroot = ash_zsh_root();
+    if (!zroot) {
 	zsfree(query);
 	return 1;
     }
-    snprintf(script, sizeof(script), "%s/src/ash_shell.py", root);
-    zsfree(root);
+    snprintf(script, sizeof(script), "%s/ash/ash_exec_bridge.py", zroot);
+    zsfree(zroot);
 
     level = ash_env("ASH_LEVEL");
     if (!level || !*level) {
@@ -501,6 +631,8 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
     av[n++] = ash_session;
     av[n++] = (char *) "--level";
     av[n++] = lvlbuf;
+    av[n++] = (char *) "--timeout";
+    av[n++] = tobuf;
     av[n] = NULL;
 
     out = ash_capture(av, timeout, &status);
@@ -510,6 +642,7 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
 		 timeout);
 	return 3;
     }
+    ash_apply_exec(out);
     reply = ash_reply_from_output(out);
     if (!reply) {
 	zsfree(out);
