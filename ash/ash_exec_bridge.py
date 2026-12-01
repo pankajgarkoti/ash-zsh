@@ -36,12 +36,77 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
-MAX_OUTPUT = 4000          # bound before redaction, as in ash_ni.py
-MAX_EXEC_SECONDS = 20      # leave room in the 45-second builtin budget
+MAX_OUTPUT = 20000         # a full local listing; truncation is labelled below
+MAX_FIELD_CHARS = 20000    # override ash_agent's 600-char event/tagged cap
+MAX_EXEC_SECONDS = 20      # leave room in the bounded builtin wait
+
+
+class BoundedProvider:
+    """One paid-model call with a hard, process-group timeout.
+
+    ash_agent.OpencodeProvider uses a soft subprocess timeout which can hang
+    while a grandchild still holds the stdout pipe.  Here the whole process
+    group is killed, so the turn cannot run past the bound.
+    """
+
+    def __init__(self, model, timeout):
+        self.model = model
+        self.timeout = int(timeout)
+        self.last_output = ""
+        self.last_returncode = None
+
+    def call(self, prompt):
+        err = ""
+        proc = subprocess.Popen(
+            ["opencode", "run", "--model", self.model, prompt],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out, err = proc.communicate()
+            detail = (err or "").strip().replace("\n", " ")[:300]
+            reason = "provider %s exceeded %ds hard bound" % (self.model,
+                                                              self.timeout)
+            if detail:
+                reason += ": " + detail
+            raise RuntimeError(reason)
+        if proc.returncode != 0:
+            raise RuntimeError("provider exited %s: %s" %
+                               (proc.returncode, (err or "").strip()[:300]))
+        if not (out or "").strip():
+            raise RuntimeError("provider returned empty output")
+        self.last_output = out
+        self.last_returncode = proc.returncode
+        # ash_agent.parse_protocol only accepts its four tags and silently
+        # discards untagged text.  A successful paid turn that answered in
+        # plain prose would otherwise emit no event at all.  Wrap that real
+        # provider text as a reply; nothing is invented here.
+        tags = ("reply:", "propose:", "state:", "done")
+        if not any(line.strip().lower().startswith(tags)
+                   for line in out.splitlines()):
+            out = "reply: " + out.strip()
+            self.last_output = out
+        return out
+
+
+def bounded_output(text, redact):
+    """Cap output once, and only admit truncation when it actually happened."""
+    raw = str(text or "")
+    cut = len(raw) > MAX_OUTPUT
+    out = redact(raw[:MAX_OUTPUT])[:MAX_OUTPUT]
+    if cut:
+        out += "\n[ash: output truncated at %d chars]" % MAX_OUTPUT
+    return out
 
 
 def load_ash(root):
@@ -204,11 +269,41 @@ def main(argv=None):
 
     # Exactly one agent turn, through the ash shell path.  Capture its tagged
     # stdout so we can both relay it and read the proposal it emitted.
+    # ash_agent caps every recorded/tagged field at 600 chars, which is what
+    # chopped the local listing.  Raise that cap for this one bridge process
+    # so the real command result survives into the single display block.
+    agent.MAX_FIELD_CHARS = MAX_FIELD_CHARS
+
     provider = shell.FakeProvider(fake) if fake else None
+    provider_error = ""
+    if provider is None:
+        # No arbitrary small clamp: the bound is the builtin's sourced wait
+        # minus the few seconds needed to relay and execute the result.  The
+        # shell sets that wait from ASH_AGENT_TIMEOUT (60 s by default), and
+        # the model still comes from ASH_AGENT_MODEL.
+        secs = max(5, args.timeout - 4)
+        provider = BoundedProvider(agent.configured_model(), secs)
+    # ash_agent.build_prompt only replays the session transcript; the accepted
+    # Enter line lives in a different sink, so the model was being asked a
+    # question it never received and spent its whole budget on a refusal.
+    # Inject the redacted query into the one prompt this turn will send.
+    base_build_prompt = agent.build_prompt
+
+    def build_prompt_with_query(session, cwd=None, **kwargs):
+        prompt = base_build_prompt(session, cwd=cwd, **kwargs)
+        query = redact(line_for_agent)[:2000]
+        return (prompt + "\n\n=== USER REQUEST ===\n" + query +
+                "\n=== END USER REQUEST ===\n")
+
+    agent.build_prompt = build_prompt_with_query
+
     capture = io.StringIO()
-    with contextlib.redirect_stdout(capture):
-        shell.ask(line_for_agent, args.session, decision=decision_for_agent,
-                  level=level, provider=provider)
+    try:
+        with contextlib.redirect_stdout(capture):
+            shell.ask(line_for_agent, args.session, decision=decision_for_agent,
+                      level=level, provider=provider)
+    except Exception as exc:  # noqa: BLE001 - report the sourced failure reason
+        provider_error = redact("%s: %s" % (type(exc).__name__, exc))[:300]
     agent_out = capture.getvalue()
 
     # Relay the agent's own tagged events except ash_reply and ash_exec: those
@@ -221,7 +316,15 @@ def main(argv=None):
             print(line, flush=True)
 
     replies = tagged(agent_out, "ash_reply")
-    reply = unline(shlex.split(replies[0])[1]) if replies else ""
+    reply = ""
+    if replies:
+        try:
+            reply = unline(shlex.split(replies[0])[1])
+        except (IndexError, ValueError):
+            reply = ""
+    # Leave reply empty when the provider emitted only a proposal.  An executed
+    # command is itself the result of the turn; adding a failure line here is
+    # what previously produced a listing followed by a bogus no-reply message.
     proposals = tagged(agent_out, "ash_propose")
 
     already_ran = bool(tagged(agent_out, "ash_exec")) or any(
@@ -249,12 +352,12 @@ def main(argv=None):
             # note that execution happened.  Never run the command again.
             status = "executed"
             code = "0"
-            detail = "agent path already executed this proposal"
+            detail = ""
             prior = [ev for ev in agent.read_events(args.session)
                      if ev.get("kind") == "agent_exec" and ev.get("acted") is True]
             if prior:
                 code = prior[-1].get("exit_code", 0)
-                output = redact(str(prior[-1].get("output") or ""))[:MAX_OUTPUT]
+                output = bounded_output(prior[-1].get("output"), redact)
                 if output:
                     detail = output
         elif level == "L0" or decision == "deny":
@@ -281,7 +384,7 @@ def main(argv=None):
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raw_out = "ash: execution failed: %s" % exc
                 code = 127
-            detail = redact(raw_out[:MAX_OUTPUT])[:MAX_OUTPUT]
+            detail = bounded_output(raw_out, redact)
             status = "executed"
             append_exec(agent, args.session, {
                 "kind": "agent_exec", "action": "execute", "acted": True,
@@ -297,11 +400,54 @@ def main(argv=None):
         if detail:
             summary += "\n" + detail
     elif status == "denied":
-        summary = "[ash denied] %s" % detail
+        summary = "ash: denied: %s" % detail
     else:
         summary = ""
-    final_reply = reply + ("\n" if reply and summary else "") + summary
-    emit("ash_reply", final_reply)
+
+    # Exactly one displayable block for the turn.  The widget prints ASH_REPLY
+    # verbatim; it never appends a second exec summary.  When a command already
+    # produced output, that output IS the block and no failure line is added.
+    if reply.strip():
+        # The provider sometimes narrates the command result itself.  Never add
+        # a second copy of the same header/listing below that text.
+        already = ("[ash executed]" in reply or "ash: executed" in reply or
+                   bool(detail and detail[:120] in reply))
+        final_reply = reply if (already or not summary) else reply + "\n" + summary
+    elif summary:
+        final_reply = summary
+    elif provider_error:
+        final_reply = "ash: no reply (%s)" % provider_error
+    elif replies:
+        final_reply = "ash: no reply (provider returned no text)"
+    else:
+        # No invented reply.  Report the provider's own output and exit code
+        # so a protocol mismatch is visible rather than a bare no-reply.
+        raw = getattr(provider, "last_output", "") or ""
+        rc = getattr(provider, "last_returncode", None)
+        if raw.strip():
+            final_reply = ("ash: no tagged event; provider exit=%s output: %s" %
+                           (rc, redact(raw.strip())[:1000]))
+        else:
+            final_reply = ("ash: no reply (provider produced no output; exit=%s)"
+                           % rc)
+
+    # Last guard: drop an exact second header and an exact second copy of the
+    # command output, so one Enter can never leave two result blocks behind.
+    kept = []
+    seen_header = False
+    seen_detail = False
+    for line in final_reply.splitlines():
+        if line.startswith(("[ash executed]", "ash: executed",
+                            "[ash denied]", "ash: denied:")):
+            if seen_header:
+                continue
+            seen_header = True
+        if detail and line == detail:
+            if seen_detail:
+                continue
+            seen_detail = True
+        kept.append(line)
+    emit("ash_reply", "\n".join(kept))
     return 0
 
 

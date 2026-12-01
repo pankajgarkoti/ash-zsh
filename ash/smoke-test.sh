@@ -227,10 +227,11 @@ import pathlib, sys
 p = pathlib.Path(sys.argv[1]) / "enter-route-assert.py"
 p.write_text(r'''
 import json, sys
-sink, report, zlog, label = sys.argv[1:5]
+sink, report, zlog, label, outfile = sys.argv[1:6]
 rows = [json.loads(l) for l in open(sink, encoding="utf-8") if l.strip()]
 rep = dict(l.split("=", 1) for l in open(report, encoding="utf-8") if "=" in l)
 calls = [l.rstrip("\n") for l in open(zlog, encoding="utf-8")]
+shown = open(outfile, encoding="utf-8").read().strip()
 route = [r for r in rows if r.get("kind") == "router_decision"]
 query = [r for r in rows if r.get("kind") == "agent_query"]
 starts = [r for r in rows if r.get("kind") == "command_start"]
@@ -251,18 +252,18 @@ if label.startswith(("query", "forced", "exec", "l0")):
     check(float(route[0]["router"]["confidence"]) >= 0.5, "low confidence")
     check(not any(c == ".accept-line" for c in calls),
           "routed line was accepted by the shell: %s" % calls)
-    check(any(c.startswith("-M ") for c in calls),
-          "routed reply was not displayed: %s" % calls)
+    check(any("-I" in c for c in calls) or not any(c.startswith("-M ") for c in calls),
+          "transient zle -M used instead of a persistent output block: %s" % calls)
+    check(shown, "routed reply was not printed above the prompt")
     check(not any("what's in this dir" in r.get("text", "") for r in starts),
           "raw English reached command_start")
 else:
     check(not query, "passthrough line invoked the agent")
     check(any(c == ".accept-line" for c in calls),
           "passthrough did not call zle .accept-line: %s" % calls)
-print("  %-14s router=%s/%s query=%d accept=%d display=%d" % (
+print("  %-14s router=%s/%s query=%d accept=%d printed=%s" % (
       label, route[0]["router"]["label"], route[0]["router"]["confidence"],
-      len(query), sum(c == ".accept-line" for c in calls),
-      sum(c.startswith("-M ") for c in calls)))
+      len(query), sum(c == ".accept-line" for c in calls), bool(shown)))
 ''', encoding="utf-8")
 PY
 
@@ -270,13 +271,14 @@ enter_assert() {
   # $1 session, $2 label prefix
   python3 "$TMP/enter-route-assert.py" \
     "$ASH_TRANSCRIPT_DIR/$1.jsonl" "$TMP/$1.report" "$TMP/$1.zle" "$2" \
-    || fail "enter-route assertions: $1"
+    "$TMP/$1.out" || fail "enter-route assertions: $1"
 }
 
 APOS_MARKER="$TMP/apos-executed.txt"
 run_enter ash-smoke-enter-apostrophe "what's in this dir" \
   'reply: APOSTROPHE-ROUTED' L3
-grep -q '^BUFFER=$' "$TMP/ash-smoke-enter-apostrophe.report" || fail 'apostrophe line not cleared'
+grep -q '^BUFFER=$' "$TMP/ash-smoke-enter-apostrophe.report" || \
+  fail 'accepted ask was not consumed after its line was echoed'
 grep -q '^REPLY=APOSTROPHE-ROUTED$' "$TMP/ash-smoke-enter-apostrophe.report" || \
   fail 'apostrophe reply missing'
 python3 - "$ASH_TRANSCRIPT_DIR/ash-smoke-enter-apostrophe.jsonl" <<'PY' || fail 'apostrophe sink text'
@@ -378,7 +380,7 @@ export ASH_SMOKE_REPORT="$TMP/ash-smoke-enter-gated.report"
 "$ZSH" -f "$FIXTURE" "what's in this dir" \
   >"$TMP/ash-smoke-enter-gated.out" 2>"$TMP/ash-smoke-enter-gated.err" || \
   fail 'gate-off Enter route invocation'
-grep -q 'agent path is disabled' "$TMP/ash-smoke-enter-gated.zle" || \
+grep -q 'agent path is disabled' "$TMP/ash-smoke-enter-gated.out" || \
   fail 'gate-off Enter route did not deny'
 python3 - "$ASH_TRANSCRIPT_DIR/ash-smoke-enter-gated.jsonl" \
   "$TMP/ash-smoke-enter-gated.zle" <<'PY' || fail 'gate-off Enter route routing evidence'

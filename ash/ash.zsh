@@ -35,6 +35,85 @@ ASH_ZLE_LOADED=1
 : "${ASH_ASK_TIMEOUT:=45}"
 : "${ASH_ASK_KEY:='^Xa'}"
 
+# Busy indicator for a blocking agent turn.  ZLE cannot run widget code while
+# the ash-ask builtin blocks, so the reliable part is a static status message
+# painted BEFORE the call; that message survives until the reply is displayed.
+# On a real terminal a small background spinner also writes frames straight to
+# /dev/tty, then ash-busy-off clears them.  The smoke fixture sets
+# ASH_SMOKE_ZLE and stubs zle, so it gets the static message only.
+typeset -ga ash_busy_pids
+ash-busy-on() {
+  emulate -L zsh
+  local msg="${1:-ash: working on it...}" frame
+  [[ -o zle ]] || return 0
+  zle -M "$msg"
+  [[ -e /dev/tty && -z "${ASH_SMOKE_ZLE:-}" ]] || return 0
+  (
+    local tick=0
+    while :; do
+      for frame in '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏'; do
+        (( tick++ ))
+        printf '\r %s %s %ds' "$frame" "$msg" "$(( tick / 10 ))" >/dev/tty
+        sleep 0.1
+      done
+    done
+  ) >/dev/null 2>&1 &!
+  ash_busy_pids+=($!)
+}
+ash-busy-off() {
+  emulate -L zsh
+  local pid
+  for pid in "${ash_busy_pids[@]}"; do
+    kill "$pid" 2>/dev/null || :
+  done
+  ash_busy_pids=()
+  if [[ -o zle && -e /dev/tty && -z "${ASH_SMOKE_ZLE:-}" ]]; then
+    printf '\r\033[K' >/dev/tty
+    zle -R 2>/dev/null || :
+  fi
+}
+
+# One Enter produces one persistent output block above the prompt.  zle -M is
+# a status-line message and vanishes on the next redraw, so it is never the
+# display for a result.  zle -I tells ZLE its screen model is stale; print then
+# writes the block to the terminal, and ZLE redraws only its prompt below it.
+# Multi-line replies stay one block; nothing here touches BUFFER or history.
+ash-show-output() {
+  emulate -L zsh
+  local msg="${1-}"
+  [[ -n "$msg" ]] || return 0
+  [[ -o zle ]] && zle -I
+  print -r -- "$msg"
+}
+
+# Reproduce what zsh would have shown for an accepted command: one prompt+ask
+# line in scrollback.  The live line is cleared first so the ask appears once,
+# then BUFFER is emptied by the caller and ZLE redraws a clean empty prompt.
+ash-echo-accepted() {
+  emulate -L zsh
+  local line="$1"
+  [[ -o zle ]] || return 0
+  # Expand only the prompt; the accepted line is printed as raw text so a
+  # literal '%' typed by the owner is never treated as a prompt escape.
+  local rendered
+  rendered=$(print -rP -- "$PROMPT")
+  printf '\r\033[K%s%s\n' "$rendered" "$line" >/dev/tty
+}
+
+# Bound the blocking wait.  The bridge gives the provider a shorter slice of
+# this budget and reports the real exception, so a slow model never consumes
+# the old 45 s outer timeout and then pretends no reply ever happened.
+ash-call-agent() {
+  emulate -L zsh
+  # The wait is sourced, not guessed: ASH_AGENT_TIMEOUT is ash's own provider
+  # budget.  When it is unset use a 60 s default that lets the paid model
+  # finish.  The bridge derives its provider bound from this same value.
+  local bound="${ASH_AGENT_TIMEOUT:-60}"
+  [[ "$bound" == <1-600> ]] || bound=60
+  local -x ASH_ASK_TIMEOUT=$bound
+  ash-ask "$1"
+}
+
 # Explicit, opt-in agent turn.  With no query argument and a live ZLE, prompt
 # in the minibuffer with vared.  Non-interactive callers pass the query as $1
 # (used by the smoke tests); no minibuffer is attempted there.
@@ -54,38 +133,27 @@ ash-ask-widget() {
   fi
   [[ -z "$query" ]] && return 1
 
-  ash-ask "$query"
+  ash-busy-on "ash: working on it... [$query]"
+  ash-call-agent "$query"
   rc=$?
-  (( rc == 0 )) || return "$rc"
+  ash-busy-off
+  if (( rc != 0 )); then
+    # A failed turn is not a lost reply: say why instead of a bare message.
+    ash-show-output "ash: no reply (agent turn failed, exit $rc)"
+    return "$rc"
+  fi
+  if [[ -z "${ASH_REPLY-}" ]]; then
+    ash-show-output 'ash: no reply (provider returned no text)'
+    return 1
+  fi
 
+  # The bridge already composed the one display block in ASH_REPLY: reply text
+  # plus, when relevant, the executed command and its output.  Never append a
+  # second summary here, and never feed agent text into the editor buffer.
   reply="${ASH_REPLY-}"
-  exec_status="${ASH_EXEC_STATUS-}"
-  exec_code="${ASH_EXEC_EXIT-}"
-  exec_cmd="${ASH_EXEC_COMMAND-}"
-  exec_out="${ASH_EXEC_OUTPUT-}"
-  exec_reason="${ASH_EXEC_REASON-}"
   msg="$reply"
-
-  # Display only.  Never feed agent text back into the editor buffer and
-  # never replace or reroute what the owner typed.
-  if [[ "$exec_status" == executed ]]; then
-    msg+=$'\n'"ash: executed $exec_cmd (exit $exec_code)"
-    if [[ -n "$exec_out" ]]; then
-      if (( ${#exec_out} > 800 )); then
-        exec_out="${exec_out[1,800]}..."
-      fi
-      msg+=$'\n'"$exec_out"
-    fi
-  elif [[ "$exec_status" == denied ]]; then
-    msg+=$'\n'"ash: denied: $exec_reason"
-  fi
-
   ASH_LAST_REPLY="$msg"
-  if [[ -o zle ]]; then
-    zle -M "${msg:-ash: no reply}"
-  else
-    print -r -- "$msg"
-  fi
+  ash-show-output "$msg"
   return 0
 }
 
@@ -96,32 +164,35 @@ ash-ask-widget() {
 # sigil shortcut is not used for routed lines.
 ash-accept-line() {
   emulate -L zsh
-  local line="$BUFFER" decision meta label conf force='' route_agent=0 rc
+  local line="$BUFFER" decision='' label='' conf=0 force='' route_agent=0 rc
   local clean msg exec_status exec_code exec_cmd exec_out exec_reason
+  local route_out route_line key val router_agent=0
 
   [[ -n "$line" ]] || { zle .accept-line; return; }
 
-  # Router first, on the raw buffer.  Apostrophes stay inside a quoted argv
-  # element, so the shell parser never sees them.
-  decision=$(python3 "$ASH_ROOT/src/ash_router.py" --text "$line" 2>/dev/null)
+  # Router first, on the raw buffer, against the daemon socket.  One helper
+  # process now does the socket query, the redacted sink write and the JSON
+  # parse; zsh reads plain KEY<TAB>value lines, so no python3 -c is spawned.
+  route_out=$(python3 -B "$ASH_ZSH_ROOT/ash/ash_enter_helper.py" \
+    --text "$line" --session "${ASH_SESSION:-ash-default}" 2>/dev/null)
   rc=$?
-  if (( rc != 0 )) || [[ -z "$decision" ]]; then
+  if (( rc != 0 )) || [[ -z "$route_out" ]]; then
     # No router result means no agent call.  Keep normal zsh behaviour.
     zle .accept-line
     return
   fi
-
-  # Record the router decision before invocation.  ash_sink.py owns redaction,
-  # locking and the JSONL format; the 'router' field comes from --decision.
-  python3 "$ASH_ROOT/src/ash_sink.py" \
-    --session "${ASH_SESSION:-ash-default}" --kind router_decision \
-    --text "$line" --decision "$decision" >/dev/null 2>&1
-
-  meta=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("label",""), d.get("confidence",0))' \
-    "$decision" 2>/dev/null)
-  label=${meta%% *}
-  conf=${meta#* }
-  [[ "$label" == "$conf" ]] && conf=0
+  for route_line in "${(@f)route_out}"; do
+    [[ "$route_line" == *$'\t'* ]] || continue
+    key=${route_line%%$'\t'*}
+    val=${route_line#*$'\t'}
+    case "$key" in
+      DECISION) decision="$val" ;;
+      LABEL) label="$val" ;;
+      CONF) conf="$val" ;;
+      AGENT) router_agent=$val ;;
+    esac
+  done
+  [[ -n "$decision" ]] || { zle .accept-line; return; }
 
   case "$line" in
     '?'*) force=query ;;
@@ -140,9 +211,7 @@ ash-accept-line() {
 
   if [[ "$force" == query ]]; then
     route_agent=1
-  elif [[ "$label" == query ]] && \
-       python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= 0.5 else 1)' \
-         "$conf" 2>/dev/null; then
+  elif (( router_agent )); then
     route_agent=1
   fi
 
@@ -159,8 +228,9 @@ ash-accept-line() {
     1|true|yes|TRUE|YES|True|Yes) ash_enter_gate=1 ;;
   esac
   if (( ! ash_enter_gate )); then
+    ash-echo-accepted "$line"
     BUFFER=''
-    zle -M 'ash: denied: agent path is disabled (ASH_AGENT_ENABLED)'
+    ash-show-output 'ash: denied: agent path is disabled (ASH_AGENT_ENABLED)'
     return 0
   fi
 
@@ -172,34 +242,30 @@ ash-accept-line() {
     clean=${clean# }
   fi
   export ASH_ROUTER_DECISION="$decision" ASH_ROUTE_FORCE="$force"
-  ash-ask "$clean"
+  # Echo the accepted ask once as a normal command line, then empty the input
+  # so the final prompt is clean.  The spinner now runs on that empty line.
+  ash-echo-accepted "$line"
+  BUFFER=''
+  ash-busy-on "ash: working on it... [$line]"
+  ash-call-agent "$clean"
   rc=$?
+  ash-busy-off
   unset ASH_ROUTER_DECISION ASH_ROUTE_FORCE
 
-  # Consume the accepted English line.  It is never executed by zsh.
-  BUFFER=''
   if (( rc != 0 )); then
-    zle -M "ash: route failed (exit $rc)"
+    ash-show-output "ash: no reply (agent turn failed, exit $rc)"
+    return 0
+  fi
+  if [[ -z "${ASH_REPLY-}" ]]; then
+    ash-show-output 'ash: no reply (provider returned no text)'
     return 0
   fi
 
+  # One block, composed by the bridge: reply text plus the executed command
+  # and its output where applicable.  Do not append a second summary here.
   msg="${ASH_REPLY-}"
-  exec_status="${ASH_EXEC_STATUS-}"
-  exec_code="${ASH_EXEC_EXIT-}"
-  exec_cmd="${ASH_EXEC_COMMAND-}"
-  exec_out="${ASH_EXEC_OUTPUT-}"
-  exec_reason="${ASH_EXEC_REASON-}"
-  if [[ "$exec_status" == executed ]]; then
-    msg+=$'\n'"ash: executed $exec_cmd (exit $exec_code)"
-    if [[ -n "$exec_out" ]]; then
-      if (( ${#exec_out} > 800 )); then exec_out="${exec_out[1,800]}..."; fi
-      msg+=$'\n'"$exec_out"
-    fi
-  elif [[ "$exec_status" == denied ]]; then
-    msg+=$'\n'"ash: denied: $exec_reason"
-  fi
   ASH_LAST_REPLY="$msg"
-  zle -M "${msg:-ash: no reply}"
+  ash-show-output "$msg"
   return 0
 }
 
