@@ -199,4 +199,200 @@ print("  L0 events:", sorted({r.get("kind", "") for r in rows}))
 PY
 pass 'ASH_LEVEL=L0 denied execution'
 
+# ---------------------------------------------------------------------------
+# 6-11. Accepted-Enter route, offline fake replies.  The router runs first for
+# every line; its decision is recorded in the sink before any agent call.  The
+# non-interactive fixture stubs `zle`, so `.accept-line` in the zlog means the
+# line went to normal zsh, while `-M` means the routed reply was displayed.
+# ---------------------------------------------------------------------------
+FIXTURE="$ROOT/ash/enter-route-fixture.zsh"
+[ -f "$FIXTURE" ] || fail 'enter-route fixture missing'
+
+run_enter() {
+  # $1 session, $2 accepted line, $3 fake reply, $4 level
+  export ASH_SESSION="$1"
+  export ASH_FAKE_REPLY="$3"
+  export ASH_LEVEL="$4"
+  export ASH_AGENT_ENABLED=1
+  export ASH_SMOKE_ZLE="$TMP/$1.zle"
+  export ASH_SMOKE_REPORT="$TMP/$1.report"
+  "$ZSH" -f "$FIXTURE" "$2" >"$TMP/$1.out" 2>"$TMP/$1.err" || {
+    cat "$TMP/$1.out" "$TMP/$1.err" >&2
+    fail "enter-route invocation: $1"
+  }
+}
+
+python3 - "$TMP" <<'PY' || fail 'enter-route helpers'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "enter-route-assert.py"
+p.write_text(r'''
+import json, sys
+sink, report, zlog, label = sys.argv[1:5]
+rows = [json.loads(l) for l in open(sink, encoding="utf-8") if l.strip()]
+rep = dict(l.split("=", 1) for l in open(report, encoding="utf-8") if "=" in l)
+calls = [l.rstrip("\n") for l in open(zlog, encoding="utf-8")]
+route = [r for r in rows if r.get("kind") == "router_decision"]
+query = [r for r in rows if r.get("kind") == "agent_query"]
+starts = [r for r in rows if r.get("kind") == "command_start"]
+
+def check(cond, why):
+    assert cond, "%s: %s" % (label, why)
+
+check(len(route) == 1, "expected exactly one router_decision, got %d" % len(route))
+kinds = [r.get("kind") for r in rows]
+check(kinds.index("router_decision") < kinds.index("agent_query")
+      if "agent_query" in kinds else True,
+      "router_decision must precede agent_query")
+check(all(r.get("router", {}).get("label") in ("query", "command") for r in route),
+      "router decision missing label: %s" % route)
+if label.startswith(("query", "forced", "exec", "l0")):
+    check(route[0]["router"]["label"] == "query",
+          "expected router query, got %s" % route[0]["router"])
+    check(float(route[0]["router"]["confidence"]) >= 0.5, "low confidence")
+    check(not any(c == ".accept-line" for c in calls),
+          "routed line was accepted by the shell: %s" % calls)
+    check(any(c.startswith("-M ") for c in calls),
+          "routed reply was not displayed: %s" % calls)
+    check(not any("what's in this dir" in r.get("text", "") for r in starts),
+          "raw English reached command_start")
+else:
+    check(not query, "passthrough line invoked the agent")
+    check(any(c == ".accept-line" for c in calls),
+          "passthrough did not call zle .accept-line: %s" % calls)
+print("  %-14s router=%s/%s query=%d accept=%d display=%d" % (
+      label, route[0]["router"]["label"], route[0]["router"]["confidence"],
+      len(query), sum(c == ".accept-line" for c in calls),
+      sum(c.startswith("-M ") for c in calls)))
+''', encoding="utf-8")
+PY
+
+enter_assert() {
+  # $1 session, $2 label prefix
+  python3 "$TMP/enter-route-assert.py" \
+    "$ASH_TRANSCRIPT_DIR/$1.jsonl" "$TMP/$1.report" "$TMP/$1.zle" "$2" \
+    || fail "enter-route assertions: $1"
+}
+
+APOS_MARKER="$TMP/apos-executed.txt"
+run_enter ash-smoke-enter-apostrophe "what's in this dir" \
+  'reply: APOSTROPHE-ROUTED' L3
+grep -q '^BUFFER=$' "$TMP/ash-smoke-enter-apostrophe.report" || fail 'apostrophe line not cleared'
+grep -q '^REPLY=APOSTROPHE-ROUTED$' "$TMP/ash-smoke-enter-apostrophe.report" || \
+  fail 'apostrophe reply missing'
+python3 - "$ASH_TRANSCRIPT_DIR/ash-smoke-enter-apostrophe.jsonl" <<'PY' || fail 'apostrophe sink text'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+r = [x for x in rows if x.get("kind") == "router_decision"][0]
+assert r["text"] == "what's in this dir", r
+assert r["router"]["label"] == "query", r
+q = [x for x in rows if x.get("kind") == "agent_query"]
+assert q and q[0].get("trigger") == "nl", q
+print("  apostrophe sink text:", repr(r["text"]), "trigger:", q[0]["trigger"])
+PY
+enter_assert ash-smoke-enter-apostrophe query-apostrophe
+pass 'Enter route: apostrophe natural language'
+
+# The reply field is shell-quoted by Python shlex.quote; the C decoder used to
+# stop at the first quote and lose everything after an apostrophe.
+run_enter ash-smoke-enter-reply-quotes "what's in this dir" \
+  "reply: I can't show it, don't worry" L3
+python3 - "$TMP/ash-smoke-enter-reply-quotes.report" <<'PY' || fail 'apostrophe in agent reply'
+import sys
+rep = dict((k, v.rstrip("\n")) for k, v in
+           (l.split("=", 1) for l in open(sys.argv[1], encoding="utf-8")
+            if "=" in l))
+assert rep["REPLY"] == "I can't show it, don't worry", rep
+print("  decoded reply:", repr(rep["REPLY"]))
+PY
+pass 'Enter route: apostrophes in reply decoded intact'
+
+run_enter ash-smoke-enter-forced "?what's in this dir" \
+  'reply: FORCE-QUERY-OK' L3
+grep -q '^REPLY=FORCE-QUERY-OK$' "$TMP/ash-smoke-enter-forced.report" || \
+  fail '? force query reply missing'
+python3 - "$ASH_TRANSCRIPT_DIR/ash-smoke-enter-forced.jsonl" <<'PY' || fail '? force routing evidence'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+r = [x for x in rows if x.get("kind") == "router_decision"][0]
+assert r["text"] == "?what's in this dir", r
+assert r["router"]["label"] == "query", r
+assert [x for x in rows if x.get("kind") == "agent_query"], rows
+print("  ? force sink text:", repr(r["text"]), "router:", r["router"]["label"])
+PY
+enter_assert ash-smoke-enter-forced forced-query
+pass 'Enter route: ? forces query after routing'
+
+rm -f "$APOS_MARKER"
+run_enter ash-smoke-enter-exec "what's in this dir" \
+  "$(printf 'reply: exec-via-enter\npropose: printf ENTER-EXEC > %s' "$APOS_MARKER")" L3
+[ -f "$APOS_MARKER" ] || fail 'Enter route did not execute the proposal'
+[ "$(cat "$APOS_MARKER")" = 'ENTER-EXEC' ] || fail 'Enter route command ran twice or wrong'
+grep -q '^STATUS=executed$' "$TMP/ash-smoke-enter-exec.report" || fail 'Enter route status'
+grep -q '^COMMAND=printf ENTER-EXEC' "$TMP/ash-smoke-enter-exec.report" || \
+  fail 'Enter route executed command not displayed'
+python3 - "$ASH_SESSIONS_DIR/ash-smoke-enter-exec/transcript.jsonl" <<'PY' || fail 'Enter route exec event'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+acts = [r for r in rows if r.get("kind") == "agent_exec" and r.get("acted") is True]
+assert acts and acts[0].get("exit_code") == 0, acts
+assert any("ENTER-EXEC" in (r.get("text", "") + r.get("command", ""))
+           for r in acts), acts
+print("  Enter exec:", [(r.get("decision"), r.get("exit_code")) for r in acts])
+PY
+enter_assert ash-smoke-enter-exec exec-command
+pass 'Enter route: executed command shown, raw English not run'
+
+for spec in 'hi' 'ls' 'git status'; do
+  sess="ash-smoke-enter-cmd-$(printf '%s' "$spec" | tr -cd 'a-zA-Z')"
+  run_enter "$sess" "$spec" 'reply: SHOULD-NOT-RUN' L3
+  grep -q '^\.accept-line$' "$TMP/$sess.zle" || fail "command passthrough: $spec"
+  enter_assert "$sess" "command-$spec"
+done
+pass 'Enter route: hi / ls / git status pass through to zsh'
+
+run_enter ash-smoke-enter-bang '!ls' 'reply: SHOULD-NOT-RUN' L3
+grep -q '^\.accept-line$' "$TMP/ash-smoke-enter-bang.zle" || fail '! passthrough'
+grep -q '^BUFFER=ls$' "$TMP/ash-smoke-enter-bang.report" || fail '! sigil not stripped'
+enter_assert ash-smoke-enter-bang command-bang
+pass 'Enter route: ! forces shell after routing'
+
+DENY_MARKER="$TMP/enter-l0-never.txt"
+rm -f "$DENY_MARKER"
+run_enter ash-smoke-enter-l0 "what's in this dir" \
+  "$(printf 'reply: l0-enter\npropose: printf SHOULD-NOT-RUN > %s' "$DENY_MARKER")" L0
+[ ! -e "$DENY_MARKER" ] || fail 'L0 Enter route executed a proposal'
+grep -q '^STATUS=denied$' "$TMP/ash-smoke-enter-l0.report" || fail 'L0 Enter route status'
+grep -q '^REASON=L0 is shell-only; no execution$' "$TMP/ash-smoke-enter-l0.report" || \
+  fail 'L0 Enter route reason'
+enter_assert ash-smoke-enter-l0 l0-denied
+pass 'Enter route: L0 denies execution'
+
+# Routing is the default even with the agent gate off: the decision is still
+# recorded, no agent call is made, and the raw English is not executed.
+export ASH_SESSION=ash-smoke-enter-gated
+export ASH_LEVEL=L3
+export ASH_AGENT_ENABLED=0
+export ASH_FAKE_REPLY='reply: GATE-SHOULD-NOT-RUN'
+export ASH_SMOKE_ZLE="$TMP/ash-smoke-enter-gated.zle"
+export ASH_SMOKE_REPORT="$TMP/ash-smoke-enter-gated.report"
+"$ZSH" -f "$FIXTURE" "what's in this dir" \
+  >"$TMP/ash-smoke-enter-gated.out" 2>"$TMP/ash-smoke-enter-gated.err" || \
+  fail 'gate-off Enter route invocation'
+grep -q 'agent path is disabled' "$TMP/ash-smoke-enter-gated.zle" || \
+  fail 'gate-off Enter route did not deny'
+python3 - "$ASH_TRANSCRIPT_DIR/ash-smoke-enter-gated.jsonl" \
+  "$TMP/ash-smoke-enter-gated.zle" <<'PY' || fail 'gate-off Enter route routing evidence'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+calls = [l.rstrip("\n") for l in open(sys.argv[2], encoding="utf-8")]
+route = [r for r in rows if r.get("kind") == "router_decision"]
+assert len(route) == 1 and route[0]["router"]["label"] == "query", route
+assert not any(r.get("kind") == "agent_query" for r in rows), rows
+assert not any(r.get("kind", "").startswith("agent_") for r in rows), rows
+assert not any(c == ".accept-line" for c in calls), calls
+print("  gate-off router:", route[0]["router"], "agent events: 0")
+PY
+pass 'Enter route: gate off still routes and records, no agent call'
+
+export ASH_AGENT_ENABLED=1
 printf 'ALL_SMOKE_TESTS_PASSED sink=%s\n' "$ASH_TRANSCRIPT_DIR"
