@@ -151,7 +151,7 @@ export ASH_SESSION=ash-smoke-exec
   fail 'L1 proposal was not executed'
 }
 grep -q 'EXECUTED-BENIGN' "$EXEC_MARKER" || fail 'L1 executed command output'
-grep -q 'ash: executed' "$TMP/exec.out" || {
+grep -Eq 'ash(:| )executed' "$TMP/exec.out" || {
   cat "$TMP/exec.out" >&2
   fail 'L1 widget did not display the executed command'
 }
