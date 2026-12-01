@@ -576,20 +576,35 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
     if (qlen > ASH_MAX_QUERY)
 	qlen = ASH_MAX_QUERY;
     query = zalloc((size_t) qlen + 3);
-    query[0] = '?';
-    query[1] = ' ';
-    len = 2;
+    /* The widget passes a user query that may already start with '?'.
+     * Do not add a second sigil: it produced '? ? ...' in the prompt and
+     * made the first test turns look broken (1 Dec -> 2 Dec). */
+    len = 0;
     for (i = 0; argv[i] && len < qlen + 2; i++) {
-	char *w = unmetafy(ztrdup(argv[i]), NULL);
-	int wl = strlen(w);
+	char *orig = unmetafy(ztrdup(argv[i]), NULL);
+	char *w = orig;
+	int wl;
 
+	if (i == 0) {
+	    if (*w == '?') {
+		query[len++] = '?';
+		query[len++] = ' ';
+		w++;
+		if (*w == ' ')
+		    w++;
+	    } else {
+		query[len++] = '?';
+		query[len++] = ' ';
+	    }
+	}
+	wl = strlen(w);
 	if (wl > qlen + 2 - len)
 	    wl = qlen + 2 - len;
 	memcpy(query + len, w, (size_t) wl);
 	len += wl;
 	if (i > 0 && len < qlen + 2)
 	    query[len++] = ' ';
-	zsfree(w);
+	zsfree(orig);
     }
     query[len] = '\0';
 
