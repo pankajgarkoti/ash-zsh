@@ -26,6 +26,7 @@ fi
 TMP=$(mktemp -d /tmp/opencode/ash-zsh-smoke.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 export ASH_ROOT="$ASH_REPO"
+export ASH_ZSH_ROOT="$ROOT"
 export ASH_TRANSCRIPT_DIR="$TMP/sink"
 export ASH_SESSIONS_DIR="$TMP/sessions"
 mkdir -p "$ASH_TRANSCRIPT_DIR" "$ASH_SESSIONS_DIR"
@@ -128,5 +129,74 @@ assert not any(r.get("kind", "").startswith("agent_") for r in rows), rows
 print("  gate-off events:", sorted(kinds))
 PY
 pass 'ASH_AGENT_ENABLED=0 made no agent call'
+
+# ---------------------------------------------------------------------------
+# 4. L1 execution: the agent's benign proposal is actually executed.
+# ---------------------------------------------------------------------------
+export ASH_AGENT_ENABLED=1
+export ASH_LEVEL=L1
+EXEC_MARKER="$TMP/executed.txt"
+rm -f "$EXEC_MARKER"
+ASH_FAKE_REPLY=$(printf 'reply: exec-ok\npropose: printf EXECUTED-BENIGN > %s' "$EXEC_MARKER")
+export ASH_FAKE_REPLY
+export ASH_SESSION=ash-smoke-exec
+
+"$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-ask-widget '? create a benign scratch file'" \
+  >"$TMP/exec.out" 2>"$TMP/exec.err" || {
+    cat "$TMP/exec.err" >&2
+    fail 'L1 execution widget exited non-zero'
+  }
+[ -f "$EXEC_MARKER" ] || {
+  cat "$TMP/exec.out" "$TMP/exec.err" >&2
+  fail 'L1 proposal was not executed'
+}
+grep -q 'EXECUTED-BENIGN' "$EXEC_MARKER" || fail 'L1 executed command output'
+grep -q 'ash: executed' "$TMP/exec.out" || {
+  cat "$TMP/exec.out" >&2
+  fail 'L1 widget did not display the executed command'
+}
+python3 - "$ASH_SESSIONS_DIR/$ASH_SESSION/transcript.jsonl" <<'PY' || fail 'L1 acted=true execution event'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+acts = [r for r in rows if r.get("kind") == "agent_exec"]
+assert acts and any(r.get("acted") is True for r in acts), acts
+assert any(r.get("decision") in ("allow", "confirm") for r in acts), acts
+assert all("swordfish" not in json.dumps(r) for r in acts)
+print("  L1 execution events:", [(r.get("decision"), r.get("acted"),
+                                  r.get("exit_code")) for r in acts])
+PY
+pass 'L1 ash-ask executed the agent proposal'
+
+# ---------------------------------------------------------------------------
+# 5. L0 deny: no execution at all, even with the same benign proposal.
+# ---------------------------------------------------------------------------
+export ASH_LEVEL=L0
+DENY_MARKER="$TMP/never-executed.txt"
+rm -f "$DENY_MARKER"
+ASH_FAKE_REPLY=$(printf 'reply: l0-ok\npropose: printf SHOULD-NOT-RUN > %s' "$DENY_MARKER")
+export ASH_FAKE_REPLY
+export ASH_SESSION=ash-smoke-l0
+
+"$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-ask-widget '? create a scratch file at L0'" \
+  >"$TMP/l0.out" 2>"$TMP/l0.err" || {
+    cat "$TMP/l0.err" >&2
+    fail 'L0 widget exited non-zero'
+  }
+[ ! -e "$DENY_MARKER" ] || fail 'L0 executed a proposal'
+grep -q 'ash: denied' "$TMP/l0.out" || {
+  cat "$TMP/l0.out" >&2
+  fail 'L0 widget did not display the denial'
+}
+python3 - "$ASH_SESSIONS_DIR/$ASH_SESSION/transcript.jsonl" <<'PY' || fail 'L0 execution event'
+import json, os, sys
+path = sys.argv[1]
+rows = ([json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+        if os.path.exists(path) else [])
+assert not any(r.get("kind") == "agent_exec" and r.get("acted") is True
+               for r in rows), rows
+assert not any(r.get("kind") == "agent_query" for r in rows), rows
+print("  L0 events:", sorted({r.get("kind", "") for r in rows}))
+PY
+pass 'ASH_LEVEL=L0 denied execution'
 
 printf 'ALL_SMOKE_TESTS_PASSED sink=%s\n' "$ASH_TRANSCRIPT_DIR"
