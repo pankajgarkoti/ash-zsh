@@ -161,6 +161,13 @@ under the temporary directory. Both execution cases use an offline fake
 provider reply, so no provider call or host mutation is involved. Set
 `ASH_SMOKE_FAKE_REPLY` to run the agent assertions offline too.
 
+**Current status:** the native event pair, redaction, gate-off and L0 denial
+checks pass, and the benign L1 scratch marker is created. The L1 display
+assertion currently fails with exit 1 (`FAIL L1 widget did not display the
+executed command`): the widget prints `[ash executed] ...` while the script
+greps for `ash: executed`. Do not claim a fully green smoke run until that
+assertion is reconciled. This branch is still not the fork default.
+
 ## Upgrade / rebase
 
 ```sh
