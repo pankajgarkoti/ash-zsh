@@ -8,6 +8,14 @@ Policy is not reimplemented here: the decision comes from the agent's tagged
 ``ash_propose`` line, which ``ash/src/ash_policy.py`` produced, and the exact
 command comes from that agent's own 0600 pending side-car.
 
+For an accepted Enter line the ZLE widget calls the local router first, records
+its JSON decision in the sink, and passes that JSON here as ``--decision``.
+``shell.ask(..., decision=...)`` then admits natural language via the router.
+Without a router decision the bridge never calls the agent, so natural-language
+lines cannot silently fall through to the old sigil-only path.  ``--force query``
+is applied only on top of a real router decision; ``--force shell`` is handled
+by the widget, which passes the line to zsh unchanged.
+
 Tagged stdout (one line each):
 
   ash_exec 'status' 'exit' 'command' 'detail'
@@ -25,6 +33,7 @@ agent's other tagged events.  No policy rules are duplicated in this file.
 import argparse
 import contextlib
 import io
+import json
 import os
 import shlex
 import subprocess
@@ -99,6 +108,35 @@ def fields_of(line):
     return fields
 
 
+def routed_decision(raw, force):
+    """Apply a post-router force to the router's own JSON decision.
+
+    The router always runs first and its JSON is passed here verbatim.  A '?'
+    line forces query and a '!' line forces shell, but only after routing; the
+    shell force is applied by the ZLE widget, so this helper only handles the
+    query force.  The router fields are preserved and the override is labelled,
+    so the sink and the agent can still see what the router actually said.
+    """
+    try:
+        decision = json.loads(raw) if raw else {}
+    except ValueError:
+        decision = {}
+    if not isinstance(decision, dict):
+        decision = {}
+    if force != "query":
+        return raw, decision
+    forced = dict(decision)
+    forced["label"] = "query"
+    try:
+        forced["confidence"] = max(1.0, float(decision.get("confidence") or 0))
+    except (TypeError, ValueError):
+        forced["confidence"] = 1.0
+    forced["via"] = "%s+force-query" % (decision.get("via") or "router")
+    forced["router_label"] = decision.get("label", "")
+    forced["forced"] = "query"
+    return json.dumps(forced), forced
+
+
 def exact_command(agent, session, fields):
     """Prefer the exact, unredacted command in the agent's 0600 side-car."""
     pid = fields.get("id", "")
@@ -122,6 +160,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="ash fork agent/execution bridge")
     ap.add_argument("--line", required=True)
     ap.add_argument("--session", default=os.environ.get("ASH_SESSION", "ash-default"))
+    ap.add_argument("--decision", default="",
+                    help="router JSON for an accepted line; required to invoke the agent")
+    ap.add_argument("--force", default="", choices=("", "query", "shell"),
+                    help="post-router override: '?' -> query, '!' -> shell")
     ap.add_argument("--level", default=None)
     ap.add_argument("--timeout", type=int, default=45)
     args = ap.parse_args(argv)
@@ -137,18 +179,45 @@ def main(argv=None):
               file=sys.stderr)
         return 2
 
+    # Router-first contract: the ZLE widget ran the router once and recorded
+    # its decision in the sink before this process started.  Routed lines carry
+    # that JSON decision, so should_invoke takes the 'nl' path instead of the
+    # old sigil shortcut.  Strip a leading sigil from the agent's copy of the
+    # text; the router saw the raw line including the sigil.
+    routed = bool(args.decision)
+    decision_for_agent = ""
+    line_for_agent = args.line
+    if routed:
+        line_for_agent = args.line.lstrip()
+        if line_for_agent[:1] in ("?", "!"):
+            line_for_agent = line_for_agent[1:]
+        decision_for_agent, forced = routed_decision(args.decision, args.force)
+        if forced:
+            print("ash: routed via router decision (force=%s)" %
+                  (forced.get("forced") or args.force or "none"),
+                  file=sys.stderr, flush=True)
+    elif args.force == "query":
+        # Never call the agent without a router result, even for an explicit
+        # force.  The widget always supplies --decision before --force.
+        print("ash: --force query requires a router --decision", file=sys.stderr)
+        return 2
+
     # Exactly one agent turn, through the ash shell path.  Capture its tagged
     # stdout so we can both relay it and read the proposal it emitted.
     provider = shell.FakeProvider(fake) if fake else None
     capture = io.StringIO()
     with contextlib.redirect_stdout(capture):
-        shell.ask(args.line, args.session, level=level, provider=provider)
+        shell.ask(line_for_agent, args.session, decision=decision_for_agent,
+                  level=level, provider=provider)
     agent_out = capture.getvalue()
 
-    # Relay the agent's own tagged events except ash_reply: we replace that
-    # with one composed reply below so the C builtin sees a single value.
+    # Relay the agent's own tagged events except ash_reply and ash_exec: those
+    # two are replaced below with one canonical reply and one canonical exec
+    # summary.  Relaying the agent's `ash_exec id=...` line made the C builtin
+    # parse that event instead of the bridge summary, so ASH_EXEC_STATUS ended
+    # up as "id=..." for commands the agent had already run.
     for line in agent_out.splitlines():
-        if not line.startswith("ash_reply "):
+        if not line.startswith(("ash_reply ", "ash_exec ")):
             print(line, flush=True)
 
     replies = tagged(agent_out, "ash_reply")
@@ -175,9 +244,19 @@ def main(argv=None):
                                      trigger="sigil").decision
         shown = redact(command)[:400]
         if already_ran:
+            # The ash agent loop already ran this proposal.  Reuse its real
+            # exit code and output so the widget shows the result, not just a
+            # note that execution happened.  Never run the command again.
             status = "executed"
             code = "0"
             detail = "agent path already executed this proposal"
+            prior = [ev for ev in agent.read_events(args.session)
+                     if ev.get("kind") == "agent_exec" and ev.get("acted") is True]
+            if prior:
+                code = prior[-1].get("exit_code", 0)
+                output = redact(str(prior[-1].get("output") or ""))[:MAX_OUTPUT]
+                if output:
+                    detail = output
         elif level == "L0" or decision == "deny":
             status = "denied"
             reason = reason or "L0 is shell-only; no execution"

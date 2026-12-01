@@ -291,6 +291,14 @@ ash_capture(char **cmdargv, int timeout, int *status_out)
 	dup2(fds[1], 1);
 	close(fds[0]);
 	close(fds[1]);
+	/* The bridge must not inherit the ZLE terminal on stdin: a provider
+	 * that sees a TTY switches to interactive output and emits no ash tags. */
+	nullfd = open("/dev/null", O_RDONLY);
+	if (nullfd >= 0) {
+	    dup2(nullfd, 0);
+	    if (nullfd > 2)
+		close(nullfd);
+	}
 	nullfd = open("/dev/null", O_WRONLY);
 	if (nullfd >= 0) {
 	    dup2(nullfd, 2);
@@ -378,10 +386,17 @@ ash_decode_reply(const char *p)
     q = zalloc(strlen(p) + 1);
     if (*p == '\'') {
 	p++;
-	while (*p && *p != '\'') {
-	    if (*p == '\\' && p[1] == '\'' && p[2] == '\'') {
+	while (*p) {
+	    /* Python shlex.quote writes ' as '"'"' inside a quoted field. */
+	    if (*p == '\'' && p[1] == '"' && p[2] == '\'' &&
+		p[3] == '"' && p[4] == '\'') {
+		q[j++] = '\'';
+		p += 5;
+	    } else if (*p == '\\' && p[1] == '\'' && p[2] == '\'') {
 		q[j++] = '\'';
 		p += 3;
+	    } else if (*p == '\'') {
+		break;
 	    } else {
 		q[j++] = *p++;
 	    }
@@ -459,10 +474,17 @@ ash_next_field(const char **pp)
     raw = zalloc(strlen(p) + 1);
     if (*p == '\'') {
 	p++;
-	while (*p && *p != '\'') {
-	    if (*p == '\\' && p[1] == '\'' && p[2] == '\'') {
+	while (*p) {
+	    /* Python shlex.quote writes ' as '"'"' inside a quoted field. */
+	    if (*p == '\'' && p[1] == '"' && p[2] == '\'' &&
+		p[3] == '"' && p[4] == '\'') {
+		raw[i++] = '\'';
+		p += 5;
+	    } else if (*p == '\\' && p[1] == '\'' && p[2] == '\'') {
 		raw[i++] = '\'';
 		p += 3;
+	    } else if (*p == '\'') {
+		break;
 	    } else {
 		raw[i++] = *p++;
 	    }
@@ -547,18 +569,27 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
     char *to;
     char *out;
     char *reply;
+    char *decision;
+    char *force;
     char script[PATH_MAX];
     char lvlbuf[32];
     char tobuf[32];
     int qlen = 0, len, i, n = 0, timeout = ASH_DEFAULT_TIMEOUT;
     int status = 0;
-    char *av[16];
+    int routed;
+    char *av[20];
 
     /* Opt-in gate first: no spawn, no transcript turn, no provider call. */
     if (!ash_env_is_on("ASH_AGENT_ENABLED")) {
 	zwarnnam(name, "ash agent path is disabled; set ASH_AGENT_ENABLED=1");
 	return 2;
     }
+
+    /* The Enter widget calls the router first and exports its JSON decision
+     * here.  Without it this remains the explicit '?' agent turn. */
+    decision = ash_env("ASH_ROUTER_DECISION");
+    force = ash_env("ASH_ROUTE_FORCE");
+    routed = decision && *decision;
 
     /* zsh builtin argv[0] is the first user argument, not the command name. */
     for (i = 0; argv[i]; i++)
@@ -585,7 +616,7 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
 	char *w = orig;
 	int wl;
 
-	if (i == 0) {
+	if (i == 0 && !routed) {
 	    if (*w == '?') {
 		query[len++] = '?';
 		query[len++] = ' ';
@@ -636,7 +667,8 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
 	zsfree(to);
     snprintf(tobuf, sizeof(tobuf), "%d", timeout);
 
-    /* An explicit widget press is the sigil equivalent; --line starts '?'. */
+    /* Explicit press: --line starts '?'.  Routed line: pass the router's JSON
+     * decision and any post-router force straight through to the bridge. */
     av[n++] = (char *) "python3";
     av[n++] = (char *) "-B";
     av[n++] = script;
@@ -648,10 +680,22 @@ bin_ash_ask(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
     av[n++] = lvlbuf;
     av[n++] = (char *) "--timeout";
     av[n++] = tobuf;
+    if (routed) {
+	av[n++] = (char *) "--decision";
+	av[n++] = decision;
+	if (force && *force) {
+	    av[n++] = (char *) "--force";
+	    av[n++] = force;
+	}
+    }
     av[n] = NULL;
 
     out = ash_capture(av, timeout, &status);
     zsfree(query);
+    if (decision)
+	zsfree(decision);
+    if (force)
+	zsfree(force);
     if (!out) {
 	zwarnnam(name, "ash agent call timed out or failed after %ds",
 		 timeout);
