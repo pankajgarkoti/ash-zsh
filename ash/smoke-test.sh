@@ -396,5 +396,27 @@ print("  gate-off router:", route[0]["router"], "agent events: 0")
 PY
 pass 'Enter route: gate off still routes and records, no agent call'
 
+# ---------------------------------------------------------------------------
+# 14. Spinner cleanup: one fixed-width busy line, cleared before the result.
+# ---------------------------------------------------------------------------
+busy_out=$("$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-busy-frame '⠋' 4" \
+  2>/dev/null) || fail 'ash-busy-frame exited non-zero'
+printf '%s' "$busy_out" | python3 -c '
+import sys
+d = sys.stdin.buffer.read()
+assert d.startswith(b"\r\x1b[K \xe2\xa0\x8b ash: working on it... 4s"), d
+assert b"\n" not in d, d
+assert b"query" not in d and b"what" not in d, d
+print("  busy frame bytes:", d)
+' || fail 'busy frame is not one cleared fixed-width line'
+if grep -q 'working on it... \[' "$ASH_ZSH_FILE"; then
+  fail 'spinner still carries the bracketed query text'
+fi
+grep -qF "printf '\\r\\033[K' >/dev/tty" "$ASH_ZSH_FILE" || \
+  fail 'ash-busy-off does not erase the busy line before the result'
+"$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-busy-off" >/dev/null 2>&1 || \
+  fail 'ash-busy-off failed outside ZLE'
+pass 'spinner: one cleared fixed-width busy line, no bracketed query'
+
 export ASH_AGENT_ENABLED=1
 printf 'ALL_SMOKE_TESTS_PASSED sink=%s\n' "$ASH_TRANSCRIPT_DIR"

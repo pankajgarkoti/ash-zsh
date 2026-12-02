@@ -38,13 +38,21 @@ ASH_ZLE_LOADED=1
 # Busy indicator for a blocking agent turn.  ZLE cannot run widget code while
 # the ash-ask builtin blocks, so the reliable part is a static status message
 # painted BEFORE the call; that message survives until the reply is displayed.
-# On a real terminal a small background spinner also writes frames straight to
-# /dev/tty, then ash-busy-off clears them.  The smoke fixture sets
-# ASH_SMOKE_ZLE and stubs zle, so it gets the static message only.
+# On a real terminal a small background spinner redraws one fixed-width line
+# on /dev/tty: every frame starts with \r\033[K so no residue from a longer
+# previous frame can pile up into a wall of frames, and ash-busy-off erases the
+# line the same way before the result prints.  The accepted ask is already
+# visible as the echoed command line, so the spinner carries no query text.
+# The smoke fixture sets ASH_SMOKE_ZLE and stubs zle, so it gets the static
+# message only.
 typeset -ga ash_busy_pids
+ash-busy-frame() {
+  # $1 spinner glyph, $2 elapsed seconds.  One fixed-width busy line.
+  printf '\r\033[K %s ash: working on it... %ds' "$1" "$2"
+}
 ash-busy-on() {
   emulate -L zsh
-  local msg="${1:-ash: working on it...}" frame
+  local msg='ash: working on it...' frame
   [[ -o zle ]] || return 0
   zle -M "$msg"
   [[ -e /dev/tty && -z "${ASH_SMOKE_ZLE:-}" ]] || return 0
@@ -53,7 +61,7 @@ ash-busy-on() {
     while :; do
       for frame in '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏'; do
         (( tick++ ))
-        printf '\r %s %s %ds' "$frame" "$msg" "$(( tick / 10 ))" >/dev/tty
+        ash-busy-frame "$frame" "$(( tick / 10 ))" >/dev/tty
         sleep 0.1
       done
     done
@@ -133,7 +141,7 @@ ash-ask-widget() {
   fi
   [[ -z "$query" ]] && return 1
 
-  ash-busy-on "ash: working on it... [$query]"
+  ash-busy-on
   ash-call-agent "$query"
   rc=$?
   ash-busy-off
@@ -246,7 +254,7 @@ ash-accept-line() {
   # so the final prompt is clean.  The spinner now runs on that empty line.
   ash-echo-accepted "$line"
   BUFFER=''
-  ash-busy-on "ash: working on it... [$line]"
+  ash-busy-on
   ash-call-agent "$clean"
   rc=$?
   ash-busy-off
