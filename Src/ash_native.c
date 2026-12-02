@@ -201,10 +201,22 @@ mod_export void
 ash_native_init(void)
 {
     char *s = ash_env("ASH_SESSION");
-    char buf[64];
+    char *shared = ash_env("ASH_SESSION_SHARED");
+    char buf[256];
 
     if (s && *s) {
-	ash_session = ztrdup(s);
+	if (shared && (!strcmp(shared, "1") ||
+		       !strcasecmp(shared, "true") ||
+		       !strcasecmp(shared, "yes"))) {
+	    /* Explicit opt-in: one deliberately shared, pinned session name. */
+	    ash_session = ztrdup(s);
+	} else {
+	    /* An env-pinned ASH_SESSION is namespaced per pid.  Two shells
+	     * started with the same exported name must never silently share
+	     * one transcript session; ASH_SESSION_SHARED=1 opts back in. */
+	    snprintf(buf, sizeof(buf), "%s-%d", s, (int) getpid());
+	    ash_session = ztrdup(buf);
+	}
     } else {
 	time_t now = time(NULL);
 	struct tm *tm = localtime(&now);
@@ -219,8 +231,30 @@ ash_native_init(void)
     }
     if (s)
 	zsfree(s);
+    if (shared)
+	zsfree(shared);
     /* Expose the exact session name to shell status/prompt integration. */
     setsparam("ASH_SESSION", ztrdup(ash_session));
+}
+
+/* Print the native per-process session id.  This is the single source of
+ * truth for every fork-side writer: shell code must never pass a session
+ * name an rc file could pin to a shared value. */
+/**/
+mod_export int
+bin_ash_session(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
+{
+    if (argv && argv[0]) {
+	zwarnnam(name, "usage: ash-session");
+	return 1;
+    }
+    if (!ash_session) {
+	zwarnnam(name, "ash session not initialised");
+	return 1;
+    }
+    fprintf(stdout, "%s\n", ash_session);
+    fflush(stdout);
+    return 0;
 }
 
 /**/

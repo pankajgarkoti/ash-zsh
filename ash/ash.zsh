@@ -35,6 +35,15 @@ ASH_ZLE_LOADED=1
 : "${ASH_ASK_TIMEOUT:=45}"
 : "${ASH_ASK_KEY:='^Xa'}"
 
+# Per-process session id from the native init: the single source of truth for
+# every fork-side writer.  An rc export of ASH_SESSION can never pin two shells
+# to one transcript file; the native init namespaces an env-pinned name per pid
+# unless ASH_SESSION_SHARED=1 opts in.  Shell code never passes $ASH_SESSION to
+# a writer.
+typeset -g ASH_NATIVE_SESSION
+ASH_NATIVE_SESSION=$(ash-session 2>/dev/null) || ASH_NATIVE_SESSION=''
+[[ -n "$ASH_NATIVE_SESSION" ]] || ASH_NATIVE_SESSION="${ASH_SESSION:-ash-default}"
+
 # Busy indicator for a blocking agent turn.  ZLE cannot run widget code while
 # the ash-ask builtin blocks, so the reliable part is a static status message
 # painted BEFORE the call; that message survives until the reply is displayed.
@@ -55,19 +64,25 @@ ash-busy-on() {
   emulate -L zsh
   local msg='ash: working on it...' frame
   [[ -o zle ]] || return 0
-  zle -M "$msg"
-  [[ -e /dev/tty && -z "${ASH_SMOKE_ZLE:-}" ]] || return 0
-  (
-    local tick=0
-    while :; do
-      for frame in '|' '/' '-' '\'; do
-        (( tick++ ))
-        ash-busy-frame "$frame" "$(( tick / 10 ))" >/dev/tty
-        sleep 0.1
+  if [[ -e /dev/tty && -z "${ASH_SMOKE_ZLE:-}" ]]; then
+    # Primary indicator: the tty spinner.  A zle -M status message is NOT used
+    # here: it paints one row below the accepted line and zle -R later wipes
+    # that row, leaving a blank line between the ask and the result block.
+    (
+      local tick=0
+      while :; do
+        for frame in '|' '/' '-' '\'; do
+          (( tick++ ))
+          ash-busy-frame "$frame" "$(( tick / 10 ))" >/dev/tty
+          sleep 0.1
+        done
       done
-    done
-  ) >/dev/null 2>&1 &!
-  ash_busy_pids+=($!)
+    ) >/dev/null 2>&1 &!
+    ash_busy_pids+=($!)
+  else
+    # Fallback only when the tty spinner is impossible.
+    zle -M "$msg"
+  fi
 }
 ash-busy-off() {
   emulate -L zsh
@@ -77,8 +92,10 @@ ash-busy-off() {
   done
   ash_busy_pids=()
   if [[ -o zle && -e /dev/tty && -z "${ASH_SMOKE_ZLE:-}" ]]; then
+    # Clear the spinner row only.  No zle -R here: ZLE's model row is not the
+    # row we printed on, and its redraw is what opened a blank line between
+    # the accepted ask and the result block.
     printf '\r\033[K' >/dev/tty
-    zle -R 2>/dev/null || :
   fi
 }
 
@@ -93,22 +110,29 @@ ash-show-output() {
   emulate -L zsh
   local msg="${1-}" line
   [[ -n "$msg" ]] || return 0
-  [[ -o zle ]] && zle -I
   if [[ -n "${NO_COLOR:-}" ]]; then
     print -r -- "$msg"
-    return 0
+  else
+    local -a styled
+    styled=()
+    for line in "${(@f)msg}"; do
+      case "$line" in
+        'ash: executed '*|'exit: '*|'ash: denied: '*|'ash: no reply'*|'> '*|'[ash done] '*)
+          styled+=$'\033[2m'"$line"$'\033[22m' ;;
+        *)
+          styled+="$line" ;;
+      esac
+    done
+    print -r -- "${(F)styled}"
   fi
-  local -a styled
-  styled=()
-  for line in "${(@f)msg}"; do
-    case "$line" in
-      'ash: executed '*|'exit: '*|'ash: denied: '*|'ash: no reply'*|'> '*|'[ash done] '*)
-        styled+=$'\033[2m'"$line"$'\033[22m' ;;
-      *)
-        styled+="$line" ;;
-    esac
-  done
-  print -r -- "${(F)styled}"
+  if [[ -o zle ]]; then
+    # Resync ZLE below the printed block: its model still points at the row
+    # the accepted ask was typed on.  reset-prompt redraws the (now empty)
+    # prompt at the current row and adopts it, so no blank row is inserted
+    # between the ask and the result, and the next repaint is clean.
+    zle .reset-prompt 2>/dev/null || zle -I
+  fi
+  return 0
 }
 
 # Reproduce what zsh would have shown for an accepted command: one prompt+ask
@@ -118,6 +142,10 @@ ash-echo-accepted() {
   emulate -L zsh
   local line="$1"
   [[ -o zle ]] || return 0
+  # Raw echo of the accepted line.  No zle -I here: invalidating makes ZLE
+  # repaint its stale model (still holding the ask) wherever the cursor sits,
+  # which duplicated the ask or opened a blank row.  ZLE resyncs once, below
+  # the whole printed block, via zle .reset-prompt in ash-show-output.
   # Expand only the prompt; the accepted line is printed as raw text so a
   # literal '%' typed by the owner is never treated as a prompt escape.
   local rendered
@@ -219,7 +247,7 @@ ash-accept-line() {
   # process now does the socket query, the redacted sink write and the JSON
   # parse; zsh reads plain KEY<TAB>value lines, so no python3 -c is spawned.
   route_out=$(python3 -B "$ASH_ZSH_ROOT/ash/ash_enter_helper.py" \
-    --text "$line" --session "${ASH_SESSION:-ash-default}" 2>/dev/null)
+    --text "$line" --session "$ASH_NATIVE_SESSION" 2>/dev/null)
   rc=$?
   if (( rc != 0 )) || [[ -z "$route_out" ]]; then
     # No router result means no agent call.  Keep normal zsh behaviour.

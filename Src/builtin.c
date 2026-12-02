@@ -47,6 +47,9 @@ static struct builtin builtins[] =
     /* ash fork: explicit opt-in agent entry point; no shell-state changes. */
     BUILTIN("ash-ask", 0, bin_ash_ask, 0, -1, 0, NULL, NULL),
     BUILTIN("ash_ask", 0, bin_ash_ask, 0, -1, 0, NULL, NULL),
+    /* ash fork: print the native per-process session id; no arguments. */
+    BUILTIN("ash-session", 0, bin_ash_session, 0, 0, 0, NULL, NULL),
+    BUILTIN("ash_session", 0, bin_ash_session, 0, 0, 0, NULL, NULL),
     BUILTIN("[", BINF_HANDLES_OPTS, bin_test, 0, -1, BIN_BRACKET, NULL, NULL),
     BUILTIN(".", BINF_PSPECIAL, bin_dot, 1, -1, 0, NULL, NULL),
     BUILTIN(":", BINF_PSPECIAL, bin_true, 0, -1, 0, NULL, NULL),

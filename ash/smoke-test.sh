@@ -29,6 +29,10 @@ export ASH_ROOT="$ASH_REPO"
 export ASH_ZSH_ROOT="$ROOT"
 export ASH_TRANSCRIPT_DIR="$TMP/sink"
 export ASH_SESSIONS_DIR="$TMP/sessions"
+# The suite uses fixed session names for deterministic assertions; that is the
+# ASH_SESSION_SHARED=1 opt-in.  Case 19 unsets it to prove two shells with the
+# same exported ASH_SESSION get distinct per-pid ids.
+export ASH_SESSION_SHARED=1
 mkdir -p "$ASH_TRANSCRIPT_DIR" "$ASH_SESSIONS_DIR"
 
 pass() { printf 'PASS %s\n' "$1"; }
@@ -533,6 +537,62 @@ export ASH_FAKE_REPLY='reply: PROMPT-KEEP'
 "$ZSH" -f "$TMP/prompt-preserve.zsh" >/dev/null 2>&1 || \
   fail 'an ash turn changed the user PROMPT or RPROMPT'
 pass 'ash turn leaves the rc-defined PROMPT and RPROMPT untouched'
+
+# ---------------------------------------------------------------------------
+# 19. Session isolation: same exported ASH_SESSION, two shells, two sessions.
+# ---------------------------------------------------------------------------
+if grep -q 'session "${ASH_SESSION' "$ASH_ZSH_FILE"; then
+  fail 'ash.zsh passes the shell ASH_SESSION param to a sink writer'
+fi
+grep -q 'session "$ASH_NATIVE_SESSION"' "$ASH_ZSH_FILE" || \
+  fail 'ash.zsh does not use the native per-process session id'
+s1=$(ASH_SESSION=ashrc-leak ASH_SESSION_SHARED= ASH_NATIVE_DISABLED=1 \
+  "$ZSH" -fc 'ash-session' 2>/dev/null) || fail 'ash-session builtin failed (shell 1)'
+s2=$(ASH_SESSION=ashrc-leak ASH_SESSION_SHARED= ASH_NATIVE_DISABLED=1 \
+  "$ZSH" -fc 'ash-session' 2>/dev/null) || fail 'ash-session builtin failed (shell 2)'
+[ -n "$s1" ] && [ -n "$s2" ] || fail 'ash-session printed nothing'
+[ "$s1" != "$s2" ] || fail "two shells shared one session id: $s1"
+case "$s1" in
+  ashrc-leak-*) : ;;
+  *) fail "session id not pid-namespaced: $s1" ;;
+esac
+case "$s2" in
+  ashrc-leak-*) : ;;
+  *) fail "session id not pid-namespaced: $s2" ;;
+esac
+s3=$(ASH_SESSION=ashrc-leak ASH_SESSION_SHARED=1 ASH_NATIVE_DISABLED=1 \
+  "$ZSH" -fc 'ash-session' 2>/dev/null) || fail 'ash-session builtin failed (shared 1)'
+s4=$(ASH_SESSION=ashrc-leak ASH_SESSION_SHARED=1 ASH_NATIVE_DISABLED=1 \
+  "$ZSH" -fc 'ash-session' 2>/dev/null) || fail 'ash-session builtin failed (shared 2)'
+[ "$s3" = "ashrc-leak" ] && [ "$s4" = "ashrc-leak" ] || \
+  fail "ASH_SESSION_SHARED=1 did not pin one name: $s3 / $s4"
+
+# End to end: two fixture shells, one exported name, two sink files.
+unset ASH_SESSION_SHARED
+export ASH_SESSION=ashrc-leak
+export ASH_LEVEL=L3
+export ASH_AGENT_ENABLED=1
+export ASH_FAKE_REPLY='reply: LEAK-OK'
+for tag in a b; do
+  export ASH_SMOKE_ZLE="$TMP/leak-$tag.zle"
+  export ASH_SMOKE_REPORT="$TMP/leak-$tag.report"
+  "$ZSH" -f "$FIXTURE" "what's in this dir" >"$TMP/leak-$tag.out" 2>&1 || \
+    fail "session-isolation invocation: $tag"
+done
+leak_files=$(find "$ASH_TRANSCRIPT_DIR" -maxdepth 1 -name 'ashrc-leak-*.jsonl' | wc -l)
+[ "$leak_files" = 2 ] || \
+  fail "expected two pid-namespaced sink files, found $leak_files"
+for f in "$ASH_TRANSCRIPT_DIR"/ashrc-leak-*.jsonl; do
+  python3 - "$f" <<'PY' || fail 'namespaced sink file missing its router event'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+route = [r for r in rows if r.get("kind") == "router_decision"]
+assert len(route) == 1 and route[0]["router"]["label"] == "query", rows
+print("  isolated sink:", sys.argv[1].rsplit("/", 1)[-1], "router=query")
+PY
+done
+export ASH_SESSION_SHARED=1
+pass 'session isolation: same exported ASH_SESSION yields per-pid sessions'
 
 export ASH_AGENT_ENABLED=1
 printf 'ALL_SMOKE_TESTS_PASSED sink=%s\n' "$ASH_TRANSCRIPT_DIR"
