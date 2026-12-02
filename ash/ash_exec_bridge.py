@@ -173,6 +173,24 @@ def fields_of(line):
     return fields
 
 
+def done_from_agent_out(agent_out):
+    """Parse the multi-turn agent's tagged ``ash_done turns=.. reason=..``."""
+    for line in (agent_out or "").splitlines():
+        if line.startswith("ash_done"):
+            fields = fields_of(line)
+            if fields:
+                return (fields.get("turns", ""), fields.get("max_turns", ""),
+                        fields.get("reason", ""))
+    return None
+
+
+def strip_done_lines(text):
+    """Normal mode hides the done marker; the debug mode shows it."""
+    return "\n".join(
+        line for line in str(text or "").splitlines()
+        if not line.strip().startswith("[ash done]"))
+
+
 def routed_decision(raw, force):
     """Apply a post-router force to the router's own JSON decision.
 
@@ -407,34 +425,58 @@ def main(argv=None):
     for status, code, shown, detail in exec_lines:
         emit("ash_exec", status, code, shown, detail)
 
-    summaries = []
+    # Normal mode: each command as "> command", then one short final reply.
+    # Debug mode (ASH_DEBUG=1): full detail per command, plus the turn count,
+    # the done reason and the [ash done] marker.  The ask line itself is
+    # echoed by the widget; it is never repeated here.
+    debug = os.environ.get("ASH_DEBUG", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    parts = []
+    seen_blocks = set()
     for status, command, code, detail in blocks:
         if status == "executed":
-            block = "[ash executed] %s\nexit=%s" % (command, code)
-            if detail:
-                block += "\n" + detail
+            if debug:
+                block = "ash: executed %s\nexit: %s" % (command, code)
+                if detail:
+                    block += "\n" + detail
+            else:
+                block = "> %s" % command
         else:
             block = "ash: denied: %s" % detail
-        summaries.append(block)
-    # Only identical whole blocks are duplicates; distinct commands keep their
-    # own header, exit code and output even when two commands are similar.
-    unique = []
-    for block in summaries:
-        if block not in unique:
-            unique.append(block)
-    summary = "\n".join(unique)
+        # Only identical whole blocks are duplicates; distinct commands keep
+        # their own line even when two commands are similar.
+        if block not in seen_blocks:
+            seen_blocks.add(block)
+            parts.append(block)
 
-    # Exactly one displayable block for the turn.  The widget prints ASH_REPLY
-    # verbatim; it never appends a second exec summary.  When a command already
-    # produced output, that output IS the block and no failure line is added.
-    if reply.strip():
-        # The provider sometimes narrates the command result itself.  Never add
-        # a second copy of the same header/listing below that text.
-        already = ("[ash executed]" in reply or "ash: executed" in reply or
-                   "ash: denied:" in reply)
-        final_reply = reply if (already or not summary) else reply + "\n" + summary
-    elif summary:
-        final_reply = summary
+    # One short final reply: the agent's last own reply text from the
+    # transcript, not the composed detail block the multi-turn agent also
+    # emits as its tagged line.
+    reply_events = [ev for ev in agent.read_events(args.session)
+                    if ev.get("kind") == "agent_reply"]
+    short_reply = ""
+    if reply_events:
+        short_reply = redact(str(reply_events[-1].get("text") or ""))
+    if not short_reply.strip():
+        short_reply = reply
+    if not debug:
+        short_reply = strip_done_lines(short_reply)
+    if short_reply.strip():
+        parts.append(short_reply.strip())
+
+    if debug:
+        done = done_from_agent_out(agent_out)
+        if done:
+            turns, max_turns, reason = done
+            done_line = "[ash done] turns=%s" % turns
+            if max_turns:
+                done_line += "/%s" % max_turns
+            done_line += " reason=%s" % reason
+            parts.append(done_line)
+
+    body = "\n".join(p for p in parts if p.strip())
+    if body:
+        final_reply = body
     elif provider_error:
         final_reply = "ash: no reply (%s)" % provider_error
     elif replies:
@@ -451,8 +493,6 @@ def main(argv=None):
             final_reply = ("ash: no reply (provider produced no output; exit=%s)"
                            % rc)
 
-    # No line-level header guard here: it used to collapse a multi-command
-    # turn into one header.  Duplicate whole blocks were already removed above.
     emit("ash_reply", final_reply)
     return 0
 

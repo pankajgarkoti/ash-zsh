@@ -41,14 +41,15 @@ ASH_ZLE_LOADED=1
 # On a real terminal a small background spinner redraws one fixed-width line
 # on /dev/tty: every frame starts with \r\033[K so no residue from a longer
 # previous frame can pile up into a wall of frames, and ash-busy-off erases the
-# line the same way before the result prints.  The accepted ask is already
-# visible as the echoed command line, so the spinner carries no query text.
-# The smoke fixture sets ASH_SMOKE_ZLE and stubs zle, so it gets the static
-# message only.
+# line the same way before the result prints.  Frames are plain ASCII like the
+# rest of zsh's own terminal output; no glyphs that render as boxes.  The
+# accepted ask is already visible as the echoed command line, so the spinner
+# carries no query text.  The smoke fixture sets ASH_SMOKE_ZLE and stubs zle,
+# so it gets the static message only.
 typeset -ga ash_busy_pids
 ash-busy-frame() {
-  # $1 spinner glyph, $2 elapsed seconds.  One fixed-width busy line.
-  printf '\r\033[K %s ash: working on it... %ds' "$1" "$2"
+  # $1 spinner frame, $2 elapsed seconds.  One fixed-width busy line.
+  printf '\r\033[K%s ash: working on it... %ds' "$1" "$2"
 }
 ash-busy-on() {
   emulate -L zsh
@@ -59,7 +60,7 @@ ash-busy-on() {
   (
     local tick=0
     while :; do
-      for frame in '⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏'; do
+      for frame in '|' '/' '-' '\'; do
         (( tick++ ))
         ash-busy-frame "$frame" "$(( tick / 10 ))" >/dev/tty
         sleep 0.1
@@ -85,13 +86,29 @@ ash-busy-off() {
 # a status-line message and vanishes on the next redraw, so it is never the
 # display for a result.  zle -I tells ZLE its screen model is stale; print then
 # writes the block to the terminal, and ZLE redraws only its prompt below it.
-# Multi-line replies stay one block; nothing here touches BUFFER or history.
+# Styling is restrained and zsh-native: user and command output stay verbatim;
+# only ash's own label lines are dimmed, and not at all when NO_COLOR is set,
+# so a plain terminal looks exactly like zsh's own messages.
 ash-show-output() {
   emulate -L zsh
-  local msg="${1-}"
+  local msg="${1-}" line
   [[ -n "$msg" ]] || return 0
   [[ -o zle ]] && zle -I
-  print -r -- "$msg"
+  if [[ -n "${NO_COLOR:-}" ]]; then
+    print -r -- "$msg"
+    return 0
+  fi
+  local -a styled
+  styled=()
+  for line in "${(@f)msg}"; do
+    case "$line" in
+      'ash: executed '*|'exit: '*|'ash: denied: '*|'ash: no reply'*|'> '*|'[ash done] '*)
+        styled+=$'\033[2m'"$line"$'\033[22m' ;;
+      *)
+        styled+="$line" ;;
+    esac
+  done
+  print -r -- "${(F)styled}"
 }
 
 # Reproduce what zsh would have shown for an accepted command: one prompt+ask
@@ -107,6 +124,26 @@ ash-echo-accepted() {
   rendered=$(print -rP -- "$PROMPT")
   printf '\r\033[K%s%s\n' "$rendered" "$line" >/dev/tty
 }
+
+# Normal display is minimal: each executed command as "> command" and one
+# short final reply.  Debug mode (ASH_DEBUG=1, or `ash_debug on` in .ashrc)
+# shows the full detail instead: per-command output, exit codes, the turn
+# count, the done reason and [ash done].  The bridge reads the same env var.
+ash_debug() {
+  emulate -L zsh
+  if (( $# )); then
+    case "$1" in
+      on) export ASH_DEBUG=1 ;;
+      off) export ASH_DEBUG=0 ;;
+      *) print -ru2 -- 'usage: ash_debug [on|off]'; return 1 ;;
+    esac
+  fi
+  print -r -- "ASH_DEBUG=${ASH_DEBUG:-0} (0 = normal display; 1 = full detail)"
+}
+
+# The prompt is the user's, always.  ash never sets PROMPT or RPROMPT; the
+# rc file defines the prompt and an ash turn must leave it exactly as it was.
+# (ash-echo-accepted only READS $PROMPT to echo the accepted ask once.)
 
 # Bound the blocking wait.  The bridge gives the provider a shorter slice of
 # this budget and reports the real exception, so a slow model never consumes

@@ -135,6 +135,8 @@ pass 'ASH_AGENT_ENABLED=0 made no agent call'
 # ---------------------------------------------------------------------------
 export ASH_AGENT_ENABLED=1
 export ASH_LEVEL=L1
+# Full-detail display for this case; normal mode hides exit codes by design.
+export ASH_DEBUG=1
 EXEC_MARKER="$TMP/executed.txt"
 rm -f "$EXEC_MARKER"
 ASH_FAKE_REPLY=$(printf 'reply: exec-ok\npropose: printf EXECUTED-BENIGN > %s' "$EXEC_MARKER")
@@ -151,7 +153,7 @@ export ASH_SESSION=ash-smoke-exec
   fail 'L1 proposal was not executed'
 }
 grep -q 'EXECUTED-BENIGN' "$EXEC_MARKER" || fail 'L1 executed command output'
-grep -Eq 'ash(:| )executed' "$TMP/exec.out" || {
+grep -Eq 'ash: executed|\[ash executed\]' "$TMP/exec.out" || {
   cat "$TMP/exec.out" >&2
   fail 'L1 widget did not display the executed command'
 }
@@ -166,6 +168,7 @@ print("  L1 execution events:", [(r.get("decision"), r.get("acted"),
                                   r.get("exit_code")) for r in acts])
 PY
 pass 'L1 ash-ask executed the agent proposal'
+unset ASH_DEBUG
 
 # ---------------------------------------------------------------------------
 # 5. L0 deny: no execution at all, even with the same benign proposal.
@@ -397,26 +400,139 @@ PY
 pass 'Enter route: gate off still routes and records, no agent call'
 
 # ---------------------------------------------------------------------------
-# 14. Spinner cleanup: one fixed-width busy line, cleared before the result.
+# 14. Spinner and styling: one fixed-width busy line, native zsh-like labels.
 # ---------------------------------------------------------------------------
-busy_out=$("$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-busy-frame '⠋' 4" \
+busy_out=$("$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-busy-frame '|' 4" \
   2>/dev/null) || fail 'ash-busy-frame exited non-zero'
 printf '%s' "$busy_out" | python3 -c '
 import sys
 d = sys.stdin.buffer.read()
-assert d.startswith(b"\r\x1b[K \xe2\xa0\x8b ash: working on it... 4s"), d
+assert d.startswith(b"\r\x1b[K| ash: working on it... 4s"), d
 assert b"\n" not in d, d
 assert b"query" not in d and b"what" not in d, d
+assert all(c < 128 for c in d), d
 print("  busy frame bytes:", d)
-' || fail 'busy frame is not one cleared fixed-width line'
+' || fail 'busy frame is not one cleared fixed-width ASCII line'
 if grep -q 'working on it... \[' "$ASH_ZSH_FILE"; then
   fail 'spinner still carries the bracketed query text'
+fi
+if grep -q '⠋\|⠙\|⠹\|⠸\|⠼\|⠴\|⠦\|⠧\|⠇\|⠏' "$ASH_ZSH_FILE"; then
+  fail 'spinner still uses braille glyphs that can render as boxes'
 fi
 grep -qF "printf '\\r\\033[K' >/dev/tty" "$ASH_ZSH_FILE" || \
   fail 'ash-busy-off does not erase the busy line before the result'
 "$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-busy-off" >/dev/null 2>&1 || \
   fail 'ash-busy-off failed outside ZLE'
-pass 'spinner: one cleared fixed-width busy line, no bracketed query'
+
+# Restrained styling: labels dim only when colors are allowed; NO_COLOR wins.
+styled_out=$(NO_COLOR= "$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-show-output 'ash: executed ls -la
+exit: 0
+listing line'" 2>/dev/null) || fail 'styled ash-show-output exited non-zero'
+printf '%s' "$styled_out" | python3 -c '
+import sys
+d = sys.stdin.buffer.read()
+assert b"\x1b[2mash: executed ls -la\x1b[22m" in d, d
+assert b"\x1b[2mexit: 0\x1b[22m" in d, d
+assert b"\x1b[2mlisting line" not in d, d
+print("  styled labels:", d)
+' || fail 'label lines are not dimmed while output stays verbatim'
+plain_out=$(NO_COLOR=1 "$ZSH" -fc "source '$ASH_ZSH_FILE'; ash-show-output 'ash: executed ls -la
+exit: 0'" 2>/dev/null) || fail 'NO_COLOR ash-show-output exited non-zero'
+printf '%s' "$plain_out" | python3 -c '
+import sys
+d = sys.stdin.buffer.read()
+assert b"\x1b" not in d, d
+assert b"ash: executed ls -la" in d and b"exit: 0" in d, d
+print("  NO_COLOR labels:", d)
+' || fail 'NO_COLOR did not force plain text'
+pass 'spinner: native ASCII busy line; labels dim only without NO_COLOR'
+
+# ---------------------------------------------------------------------------
+# 15. Normal display: "> command" lines and one short reply, nothing else.
+# ---------------------------------------------------------------------------
+export ASH_LEVEL=L3
+export ASH_AGENT_ENABLED=1
+unset ASH_DEBUG
+run_enter ash-smoke-enter-normal "clean this up" \
+  "$(printf 'reply: all tidy now\npropose: echo NORMOUT')" L3
+python3 - "$TMP/ash-smoke-enter-normal.out" <<'PY' || fail 'normal-mode display'
+import re, sys
+ansi = re.compile(r"\x1b\[[0-9;]*m")
+lines = [ansi.sub("", l.rstrip("\n")) for l in open(sys.argv[1], encoding="utf-8")]
+assert "> echo NORMOUT" in lines, lines
+assert "all tidy now" in lines, lines
+assert lines.index("> echo NORMOUT") < lines.index("all tidy now"), lines
+assert not any(l.startswith("ash: executed") for l in lines), lines
+assert not any(l.startswith("exit:") for l in lines), lines
+assert "NORMOUT" not in [l.strip() for l in lines if l != "> echo NORMOUT"], lines
+assert not any("[ash done]" in l for l in lines), lines
+print("  normal lines:", lines)
+PY
+enter_assert ash-smoke-enter-normal exec-normal-mode
+pass 'normal mode: "> command" then one short reply, no detail'
+
+# ---------------------------------------------------------------------------
+# 16. Debug display: per-command output, exit codes, reply, no "> " lines.
+# ---------------------------------------------------------------------------
+export ASH_DEBUG=1
+run_enter ash-smoke-enter-debug "clean this up too" \
+  "$(printf 'reply: debug tidy\npropose: echo NORMOUT')" L3
+python3 - "$TMP/ash-smoke-enter-debug.out" <<'PY' || fail 'debug-mode display'
+import re, sys
+ansi = re.compile(r"\x1b\[[0-9;]*m")
+lines = [ansi.sub("", l.rstrip("\n")) for l in open(sys.argv[1], encoding="utf-8")]
+assert any(l.startswith("ash: executed echo NORMOUT") for l in lines), lines
+assert "exit: 0" in lines, lines
+assert "NORMOUT" in [l.strip() for l in lines], lines
+assert "debug tidy" in lines, lines
+assert not any(l.startswith("> ") for l in lines), lines
+print("  debug lines:", lines)
+PY
+enter_assert ash-smoke-enter-debug exec-debug-mode
+unset ASH_DEBUG
+pass 'debug mode: full per-command detail and reply'
+
+# ---------------------------------------------------------------------------
+# 17. ash_debug toggle and done parsing.
+# ---------------------------------------------------------------------------
+"$ZSH" -fc "source '$ASH_ZSH_FILE'; ash_debug on >/dev/null; \
+[[ \$ASH_DEBUG == 1 ]] || exit 1; ash_debug off >/dev/null; \
+[[ \$ASH_DEBUG == 0 ]] || exit 1" 2>/dev/null || fail 'ash_debug on/off toggle'
+python3 - "$ROOT/ash/ash_exec_bridge.py" <<'PY' || fail 'done parsing / stripping'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bridge", sys.argv[1])
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+done = bridge.done_from_agent_out(
+    "ash_done turns=3 max_turns=8 reason=done")
+assert done == ("3", "8", "done"), done
+assert bridge.done_from_agent_out("no done here") is None
+stripped = bridge.strip_done_lines("keep\n[ash done] turns=3 reason=done")
+assert stripped == "keep", stripped
+print("  done:", done)
+PY
+pass 'ash_debug toggle; ash_done parsing and normal-mode stripping'
+
+# ---------------------------------------------------------------------------
+# 18. The prompt is the user's: an ash turn never sets PROMPT or RPROMPT.
+# ---------------------------------------------------------------------------
+if grep -qE '(^|[^A-Za-z])(R?PROMPT|PS1)=' "$ASH_ZSH_FILE"; then
+  fail 'ash.zsh assigns PROMPT or RPROMPT; the rc file owns the prompt'
+fi
+cat >"$TMP/prompt-preserve.zsh" <<'EOS'
+PROMPT='user-prompt'
+RPROMPT='user-rprompt'
+source "$ASH_ZSH_ROOT/ash/ash.zsh"
+ash-ask-widget 'Reply with exactly: reply: PROMPT-KEEP' >/dev/null 2>&1
+[[ "$PROMPT" == 'user-prompt' ]] || exit 10
+[[ "$RPROMPT" == 'user-rprompt' ]] || exit 11
+[[ -n "${ASH_REPLY:-}" ]] || exit 12
+EOS
+export ASH_SESSION=ash-smoke-prompt-keep
+export ASH_FAKE_REPLY='reply: PROMPT-KEEP'
+"$ZSH" -f "$TMP/prompt-preserve.zsh" >/dev/null 2>&1 || \
+  fail 'an ash turn changed the user PROMPT or RPROMPT'
+pass 'ash turn leaves the rc-defined PROMPT and RPROMPT untouched'
 
 export ASH_AGENT_ENABLED=1
 printf 'ALL_SMOKE_TESTS_PASSED sink=%s\n' "$ASH_TRANSCRIPT_DIR"
